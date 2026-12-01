@@ -3,6 +3,8 @@ import { AdminActions } from "./admin/actions.ts";
 import { AdminHandler } from "./admin/handler.ts";
 import { OidcClient, type OidcClientOptions } from "./admin/oidc.ts";
 import { AdminSessions } from "./admin/sessions.ts";
+import { AlertEngine } from "./alerts.ts";
+import { Analytics } from "./analytics.ts";
 import type { Config } from "./config.ts";
 import { StorageCipher } from "./crypto/storage.ts";
 import { Store } from "./db.ts";
@@ -10,6 +12,7 @@ import { createHttpServer } from "./http/server.ts";
 import { InstanceKeyResolver } from "./instance/keys.ts";
 import { createLogger, type Logger } from "./log.ts";
 import { createRelayMetrics, type RelayMetrics } from "./metrics.ts";
+import { type MailTransport, Notifier } from "./notify.ts";
 import { ApnsClient } from "./push/apns.ts";
 import { FcmClient } from "./push/fcm.ts";
 import { Relay } from "./relay.ts";
@@ -25,6 +28,8 @@ export interface App {
   stats: StatsCollector;
   actions: AdminActions;
   admin: AdminHandler | null;
+  analytics: Analytics;
+  alerts: AlertEngine;
   close(): Promise<void>;
 }
 
@@ -32,6 +37,11 @@ export interface AppOverrides {
   logger?: Logger;
   /** Tests: options for the OIDC client (e.g. an http mock identity provider). */
   oidc?: OidcClientOptions;
+  /** Tests: replaces the SMTP transport and the fetch used for the alert webhook. */
+  mailTransport?: MailTransport;
+  alertFetch?: typeof fetch;
+  /** Tests: do not start the alert timer. */
+  alertTimer?: boolean;
 }
 
 export function createApp(config: Config, overrides: AppOverrides = {}): App {
@@ -48,6 +58,15 @@ export function createApp(config: Config, overrides: AppOverrides = {}): App {
   const fcm = config.fcm ? new FcmClient(config.fcm) : null;
   const stats = new StatsCollector(store, { apns: !!apns, fcm: !!fcm });
   const actions = new AdminActions(store, logger);
+  const analytics = new Analytics(store, stats);
+  const notifier = new Notifier(config.alerts, {
+    logger,
+    publicUrl: config.publicUrl,
+    transport: overrides.mailTransport,
+    fetch: overrides.alertFetch,
+  });
+  const alerts = new AlertEngine(store, stats, notifier, logger);
+  if (overrides.alertTimer !== false) alerts.start();
   const relay = new Relay({
     store,
     keys,
@@ -104,6 +123,8 @@ export function createApp(config: Config, overrides: AppOverrides = {}): App {
         store,
         stats,
         actions,
+        analytics,
+        alerts,
         version: relayVersion(),
         commit: config.commit,
         startedAt,
@@ -134,6 +155,9 @@ export function createApp(config: Config, overrides: AppOverrides = {}): App {
       const n = store.purgeExpired();
       if (n > 0) logger.info("purged expired registrations", { count: n });
       sessions?.purge();
+      // Daily device aggregates: today's totals (refreshed hourly) and retention.
+      store.snapshotDevices();
+      store.pruneDeviceDaily();
     } catch (e) {
       logger.error("purge failed", { error: e });
     }
@@ -159,8 +183,11 @@ export function createApp(config: Config, overrides: AppOverrides = {}): App {
     stats,
     actions,
     admin,
+    analytics,
+    alerts,
     async close() {
       clearInterval(purgeTimer);
+      alerts.stop();
       stats.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       server.closeAllConnections?.();

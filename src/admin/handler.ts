@@ -1,5 +1,6 @@
 import { createHmac, randomBytes } from "node:crypto";
 import type { IncomingMessage } from "node:http";
+import { parseRange } from "../analytics.ts";
 import type { AdminConfig } from "../config.ts";
 import { safeEqual } from "../crypto/encoding.ts";
 import type { Logger } from "../log.ts";
@@ -7,6 +8,13 @@ import { cidrMatcher, rateLimitKeyForIp } from "../net/ip.ts";
 import { canonicalOrigin } from "../net/origin.ts";
 import { TokenBucketLimiter } from "../ratelimit.ts";
 import type { HttpResult } from "../relay.ts";
+import {
+  parseAlertForm,
+  parseNotableForm,
+  SettingsError,
+  saveAlertSettings,
+  saveNotableSettings,
+} from "../settings.ts";
 import {
   ActionError,
   type Actor,
@@ -29,8 +37,16 @@ import {
   SESSION_COOKIE,
   sessionCookie,
 } from "./sessions.ts";
-import { buildInstanceDetail, buildSummary, type DashboardDeps } from "./summary.ts";
 import {
+  buildAlertsView,
+  buildInstanceDetail,
+  buildInstanceHistory,
+  buildSummary,
+  buildTrends,
+  type DashboardDeps,
+} from "./summary.ts";
+import {
+  alertsPage,
   auditPage,
   type ConfirmView,
   confirmPage,
@@ -423,7 +439,16 @@ export class AdminHandler {
         if (e && e.id === doneId && e.actorSub === s.sub)
           done = { id: e.id, text: `${e.action}${e.target ? ` ${e.target}` : ""}` };
       }
-      return this.htmlResult(200, dashboardPage(s, buildSummary(this.d.dashboard), done));
+      const range = parseRange(url.searchParams.get("range"));
+      return this.htmlResult(
+        200,
+        dashboardPage(
+          s,
+          buildSummary(this.d.dashboard),
+          buildTrends(this.d.dashboard, range),
+          done,
+        ),
+      );
     }
     if (path === "/admin/instance" && get) {
       const { s } = this.session(req, true);
@@ -434,8 +459,26 @@ export class AdminHandler {
           400,
           messagePage("Invalid instance", "That is not a valid instance origin."),
         );
-      return this.htmlResult(200, instancePage(s, buildInstanceDetail(this.d.dashboard, origin)));
+      const range = parseRange(url.searchParams.get("range"), ["24h", "7d", "30d"], "7d");
+      return this.htmlResult(
+        200,
+        instancePage(
+          s,
+          buildInstanceDetail(this.d.dashboard, origin),
+          buildInstanceHistory(this.d.dashboard, origin, range),
+        ),
+      );
     }
+    if (path === "/admin/alerts" && get) {
+      const { s } = this.session(req, true);
+      if (!s) return this.redirect("/admin");
+      return this.htmlResult(
+        200,
+        alertsPage(s, buildAlertsView(this.d.dashboard), this.alertsNotice(url, s)),
+      );
+    }
+    if (path === "/admin/alerts" && method === "POST") return this.saveSettings(req, ip);
+    if (path === "/admin/alerts/test" && method === "POST") return this.testAlert(req, ip);
     if (path === "/admin/audit" && get) {
       const { s } = this.session(req, true);
       if (!s) return this.redirect("/admin");
@@ -463,7 +506,9 @@ export class AdminHandler {
       ].includes(path) ||
       path.startsWith("/admin/api/") ||
       path === "/admin/instance" ||
-      path === "/admin/audit"
+      path === "/admin/audit" ||
+      path === "/admin/alerts" ||
+      path === "/admin/alerts/test"
     ) {
       return { status: 405, body: { error: "method_not_allowed" } };
     }
@@ -664,6 +709,81 @@ export class AdminHandler {
     this.d.sessions.destroy(id);
     const target = this.d.oidc.endSessionUrl() ?? "/admin";
     return this.redirect(target, { "set-cookie": clearCookie(SESSION_COOKIE) });
+  }
+
+  /** Result of the last settings change or test of this administrator (from the audit log). */
+  private alertsNotice(
+    url: URL,
+    s: AdminSession,
+  ): { tone: "ok" | "error"; text: string } | undefined {
+    for (const param of ["saved", "tested"] as const) {
+      const id = Number(url.searchParams.get(param));
+      if (!Number.isInteger(id) || id <= 0) continue;
+      const e = this.d.actions.listAudit(1, id + 1)[0];
+      if (!e || e.id !== id || e.actorSub !== s.sub) continue;
+      if (param === "saved") {
+        const n = Object.keys((e.details?.changes as Record<string, unknown>) ?? {}).length;
+        return {
+          tone: "ok",
+          text: `Saved (audit #${e.id}): ${n === 1 ? "1 change" : `${n} changes`}.`,
+        };
+      }
+      const results =
+        (e.details?.results as Array<{ channel: string; ok: boolean; error?: string }>) ?? [];
+      if (results.length === 0)
+        return { tone: "error", text: "No channel is configured: nothing was sent." };
+      const bad = results.filter((r) => !r.ok);
+      return {
+        tone: bad.length ? "error" : "ok",
+        text: `Test alert (audit #${e.id}): ${results
+          .map((r) => `${r.channel} ${r.ok ? "sent" : `failed (${r.error ?? "error"})`}`)
+          .join(", ")}.`,
+      };
+    }
+    return undefined;
+  }
+
+  private async saveSettings(req: IncomingMessage, ip: string): Promise<HttpResult> {
+    const { form, s } = await this.verifyPost(req);
+    const store = this.d.dashboard.store;
+    const which = form.get("form");
+    try {
+      if (which === "alerts") {
+        const { next, changes } = parseAlertForm(store, form);
+        saveAlertSettings(store, next);
+        const id = this.d.actions.audit(this.actor(s, ip), "alert_settings", null, null, {
+          changes,
+        });
+        return this.redirect(`/admin/alerts?saved=${id}`);
+      }
+      if (which === "notable") {
+        const { next, changes } = parseNotableForm(store, form);
+        saveNotableSettings(store, next);
+        const id = this.d.actions.audit(this.actor(s, ip), "notable_settings", null, null, {
+          changes,
+        });
+        return this.redirect(`/admin/alerts?saved=${id}#notable`);
+      }
+    } catch (e) {
+      if (e instanceof SettingsError)
+        return this.htmlResult(
+          400,
+          alertsPage(s, buildAlertsView(this.d.dashboard), {
+            tone: "error",
+            text: `Not saved: ${e.message}.`,
+          }),
+        );
+      throw e;
+    }
+    return this.htmlResult(400, messagePage("Unknown form", "That settings form does not exist."));
+  }
+
+  private async testAlert(req: IncomingMessage, ip: string): Promise<HttpResult> {
+    const { s } = await this.verifyPost(req);
+    const actor = this.actor(s, ip);
+    const results = await this.d.dashboard.alerts.sendTest(actor.id);
+    const id = this.d.actions.audit(actor, "alert_test", null, null, { results });
+    return this.redirect(`/admin/alerts?tested=${id}`);
   }
 
   private confirmToken(

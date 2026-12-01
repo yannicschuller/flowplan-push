@@ -54,6 +54,15 @@ export interface FcmClientOptions {
   retryBaseMs?: number;
 }
 
+/** Google's token endpoint refused the service-account assertion (credentials problem). */
+export class FcmTokenRejected extends Error {
+  readonly status: number;
+  constructor(status: number) {
+    super(`OAuth token request failed: HTTP ${status}`);
+    this.status = status;
+  }
+}
+
 interface FcmErrorBody {
   error?: { status?: string; details?: Array<{ "@type"?: string; errorCode?: string }> };
 }
@@ -91,6 +100,7 @@ export class FcmClient {
         redirect: "error",
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
+      if (res.status >= 400 && res.status < 500) throw new FcmTokenRejected(res.status);
       if (!res.ok) throw new Error(`OAuth token request failed: HTTP ${res.status}`);
       const j = (await res.json()) as { access_token?: unknown; expires_in?: unknown };
       if (typeof j.access_token !== "string")
@@ -135,7 +145,10 @@ export class FcmClient {
         retryAfter = res.headers.get("retry-after") ?? undefined;
         const text = await res.text();
         if (status !== 200) errorCode = parseFcmError(text.slice(0, 16 * 1024));
-      } catch {
+      } catch (e) {
+        // A refused service account does not get better by retrying.
+        if (e instanceof FcmTokenRejected)
+          return { status: "error", reason: "oauth_token_rejected" };
         if (!retried) {
           retried = true;
           await sleep(retryDelayMs(undefined, this.retryBaseMs));

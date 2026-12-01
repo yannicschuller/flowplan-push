@@ -407,6 +407,24 @@ describe("FCM", () => {
     assert.equal((await client.send(fcmMsg())).status, "invalid");
   });
 
+  it("reports a refused service account as oauth_token_rejected, without retrying", async () => {
+    const client = new FcmClient(cfg, {
+      tokenUrl: `${mock.origin}/refused-token`,
+      fcmOrigin: mock.origin,
+      retryBaseMs: 1,
+    });
+    let n = 0;
+    mock.setResponder(() => {
+      n++;
+      return { status: 400, body: { error: "invalid_grant" } };
+    });
+    assert.deepEqual(await client.send(fcmMsg()), {
+      status: "error",
+      reason: "oauth_token_rejected",
+    });
+    assert.equal(n, 1, "one token request, no send");
+  });
+
   it("retries 503 once, refreshes the token on 401", async () => {
     const client = new FcmClient(cfg, {
       tokenUrl: mock.tokenUrl,

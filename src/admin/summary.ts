@@ -1,4 +1,19 @@
+import type { AlertEngine, AlertStateRow } from "../alerts.ts";
+import type {
+  Analytics,
+  Chart,
+  DeviceHistory,
+  NotableInstance,
+  Overview,
+  RangeKey,
+} from "../analytics.ts";
 import type { Store } from "../db.ts";
+import {
+  type AlertSettings,
+  getAlertSettings,
+  getNotableSettings,
+  type NotableSettings,
+} from "../settings.ts";
 import { MESSAGE_STATUSES, type ProviderHealth, type StatsCollector } from "../stats.ts";
 import type { AdminActions, AuditEntry } from "./actions.ts";
 
@@ -6,6 +21,8 @@ export interface DashboardDeps {
   store: Store;
   stats: StatsCollector;
   actions: AdminActions;
+  analytics: Analytics;
+  alerts: AlertEngine;
   version: string;
   commit: string | null;
   startedAt: number;
@@ -184,5 +201,75 @@ export function buildInstanceDetail(d: DashboardDeps, instance: string): Instanc
     authFailures24h: stats.lastHours("auth", instance, 24),
     rateLimited24h: stats.lastHours("rl", instance, 24),
     events: stats.recentEvents(instance),
+  };
+}
+
+export interface Trends {
+  range: RangeKey;
+  overview: Overview;
+  devices: DeviceHistory;
+  notable: NotableInstance[];
+  notableSettings: NotableSettings;
+  activeAlerts: AlertStateRow[];
+}
+
+/** Charts of the dashboard for one range; devices per day (7 days for the short ranges). */
+export function buildTrends(d: DashboardDeps, range: RangeKey): Trends {
+  const notableSettings = getNotableSettings(d.store);
+  return {
+    range,
+    overview: d.analytics.overview(range),
+    devices: d.analytics.devices(range === "30d" ? 30 : 7),
+    notable: d.analytics.notable(notableSettings),
+    notableSettings,
+    activeAlerts: d.alerts.states().filter((s) => s.active),
+  };
+}
+
+export interface InstanceHistory {
+  range: RangeKey;
+  messages: Chart;
+  totals: Record<string, number>;
+  devices: DeviceHistory;
+  /** Unix seconds of the end of the last hour with a message (30-day statistics). */
+  lastMessage: number | null;
+  notable: NotableInstance[];
+}
+
+export function buildInstanceHistory(
+  d: DashboardDeps,
+  instance: string,
+  range: RangeKey,
+): InstanceHistory {
+  const m = d.analytics.messages(range, instance);
+  const last = d.store.db
+    .prepare("SELECT MAX(hour) AS h FROM stats_hourly WHERE instance = ? AND kind = 'msg'")
+    .get(instance) as { h: number | null };
+  const nowS = d.store.nowSeconds();
+  return {
+    range,
+    messages: m.chart,
+    totals: m.totals,
+    devices: d.analytics.devices(range === "30d" ? 30 : 7, instance),
+    lastMessage: last.h === null ? null : Math.min((last.h + 1) * 3600, nowS),
+    notable: d.analytics
+      .notable(getNotableSettings(d.store))
+      .filter((n) => n.instance === instance),
+  };
+}
+
+export interface AlertsView {
+  settings: AlertSettings;
+  notable: NotableSettings;
+  channels: AlertEngine["channels"];
+  states: AlertStateRow[];
+}
+
+export function buildAlertsView(d: DashboardDeps): AlertsView {
+  return {
+    settings: getAlertSettings(d.store),
+    notable: getNotableSettings(d.store),
+    channels: d.alerts.channels,
+    states: d.alerts.states(),
   };
 }

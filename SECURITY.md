@@ -28,6 +28,7 @@ and missing headers on endpoints that serve no HTML.
 | Admin dashboard sessions | relay DB | only SHA-256 of the 256-bit session id; 30 min idle, 8 h absolute; invalidated when the admin configuration changes |
 | OIDC client secret | relay environment only | sent only to the configured identity provider's token endpoint (https) |
 | Admin audit log | relay DB | append-only (SQLite triggers refuse `UPDATE` and `DELETE`); also written to the log output |
+| SMTP password, alert webhook URL (may contain a token) | relay environment only | never stored in the database, shown in the dashboard or logged (errors are logged as codes only); sent only to the configured SMTP server / webhook |
 
 ### Attackers and what stops them
 
@@ -125,6 +126,14 @@ names are attacker-influenced). The CSP is `default-src 'none'; script-src 'self
 frame-ancestors 'none'; base-uri 'none'`: no inline script or style, no third-party resources.
 The live-refresh script only uses `textContent` and DOM APIs.
 
+**Alerts.** E-mail and webhook alerts go only to destinations set in the environment by the
+operator (`SMTP_HOST`, `ALERT_EMAIL_TO`, `ALERT_WEBHOOK_URL`); the dashboard can change
+thresholds and switch channels off, but cannot set or reveal a destination or credential, so a
+hijacked admin session cannot redirect alerts. SMTP uses STARTTLS or TLS (TLS 1.2+) unless the
+operator explicitly chooses `SMTP_SECURE=none`, which is refused together with a password.
+Webhook requests follow no redirects and time out after 10 s. Alerts carry counts and problem
+names only.
+
 **Data exposure.** The dashboard shows aggregate counters, instance origins, registration counts,
 hashed 10-character device ids and IPs truncated to /24 or /48 in recent events. It never shows
 device tokens, relay tokens, payloads, signatures, keys or secrets (tested). The audit log keeps
@@ -133,7 +142,8 @@ the full client IP of *administrators*, which the operator needs for accountabil
 **Residual risk.** Whoever controls an admin account at the identity provider controls the relay's
 operator functions, and a compromised identity provider can mint tokens for any account. The
 damage is limited to availability (blocking, deleting registrations, pausing): the dashboard
-cannot read notification content, reveal credentials or send pushes. Recommendations:
+cannot read notification content, reveal credentials or send pushes (it can also lower or
+switch off alerts; every such change is in the audit log). Recommendations:
 
 - set `ADMIN_ALLOWED_IPS` to your VPN or fixed address, so `/admin` is invisible (404) to
   everyone else;
@@ -169,9 +179,10 @@ working when the identity provider is unavailable.
 ### Implementation notes
 
 - Ed25519 verification, X25519, HKDF, AES-GCM, ES256 and RS256 for the relay protocol and the
-  APNs/FCM clients use only `node:crypto`. The runtime dependencies are `zod` and, for the
-  admin dashboard's ID-token and JWKS handling, `jose` (zero dependencies, widely used, by the
-  author of `openid-client`). Both are pinned exactly and audited in CI
+  APNs/FCM clients use only `node:crypto`. The runtime dependencies are `zod`, `jose` for the
+  admin dashboard's ID-token and JWKS handling (zero dependencies, widely used, by the author of
+  `openid-client`), and `nodemailer` for e-mail alerts (zero dependencies; file and URL access
+  in messages disabled). All are pinned exactly and audited in CI
   (`npm audit --audit-level=low`). Dependabot watches npm, GitHub Actions and the base image.
 - Secrets are compared in constant time (`crypto.timingSafeEqual` over SHA-256 digests).
 - Base64url input is decoded strictly (canonical encodings only).

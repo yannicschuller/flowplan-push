@@ -17,6 +17,7 @@ import { createRelayMetrics } from "../src/metrics.ts";
 import { ApnsClient } from "../src/push/apns.ts";
 import { FcmClient } from "../src/push/fcm.ts";
 import { Relay, type RelayLimits } from "../src/relay.ts";
+import type { RelayEventSink } from "../src/stats.ts";
 
 export const BUNDLE = "app.flowplan.mobile";
 export const INSTANCE = "https://app.flowplan.org";
@@ -167,6 +168,8 @@ export interface TestRelayOptions {
   allowedBundleIds?: string[];
   metricsToken?: string | null;
   trustProxyHops?: number;
+  /** Receives the relay's statistics events (admin analytics). */
+  events?: RelayEventSink;
 }
 
 export async function startRelay(opts: TestRelayOptions = {}) {
@@ -212,6 +215,7 @@ export async function startRelay(opts: TestRelayOptions = {}) {
     logger: silentLogger,
     limits: opts.limits,
     now,
+    events: opts.events,
   });
   const server = createHttpServer({
     relay,

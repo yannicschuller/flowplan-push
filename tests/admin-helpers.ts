@@ -3,7 +3,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { exportJWK, generateKeyPair, type JWTPayload, SignJWT } from "jose";
 import type { OidcClientOptions } from "../src/admin/oidc.ts";
-import { type App, createApp } from "../src/app.ts";
+import { type App, type AppOverrides, createApp } from "../src/app.ts";
 import { type AdminConfig, type Config, loadConfig, parseAdmin } from "../src/config.ts";
 import { silentLogger } from "../src/log.ts";
 
@@ -195,6 +195,8 @@ export interface AdminAppOptions {
   admin?: boolean;
   configure?: (c: Config) => void;
   oidc?: Omit<OidcClientOptions, "allowInsecureHttp">;
+  /** Extra app overrides (alert transports, timers). */
+  app?: Omit<AppOverrides, "logger" | "oidc">;
 }
 
 export async function startAdminApp(o: AdminAppOptions = {}) {
@@ -213,6 +215,8 @@ export async function startAdminApp(o: AdminAppOptions = {}) {
   const app: App = createApp(config, {
     logger: silentLogger,
     oidc: { allowInsecureHttp: true, ...(o.oidc ?? {}) },
+    alertTimer: false,
+    ...(o.app ?? {}),
   });
   await new Promise<void>((r) => app.server.listen(0, "127.0.0.1", r));
   const url = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`;

@@ -48,6 +48,22 @@ export interface AdminConfig {
   fingerprint: string;
 }
 
+/** Alert channels (README "Alerts"): destinations and credentials only from the environment. */
+export interface AlertChannelsConfig {
+  email: {
+    host: string;
+    port: number;
+    /** tls = implicit TLS (465), starttls = STARTTLS required (587), none = plain (local relay only). */
+    security: "tls" | "starttls" | "none";
+    user: string | null;
+    pass: string | null;
+    from: string;
+    to: string[];
+  } | null;
+  /** May contain a token (Discord, ntfy): never shown, logged or stored. */
+  webhookUrl: string | null;
+}
+
 export interface Config {
   publicUrl: string;
   host: string;
@@ -67,6 +83,7 @@ export interface Config {
   commit: string | null;
   /** PROTOCOL §6.11: widget push updates per relay token and hour (WIDGET_PUSHES_PER_HOUR). */
   widgetPushesPerTokenPerHour: number;
+  alerts: AlertChannelsConfig;
 }
 
 export const DEFAULT_WIDGET_PUSHES_PER_HOUR = 20;
@@ -308,6 +325,70 @@ export function parseAdmin(env: Env, publicUrl: string): AdminConfig | null {
   };
 }
 
+const EMAIL = /^[^\s@<>,;"]+@[^\s@<>,;"]+\.[^\s@<>,;"]+$/;
+
+export function parseAlertChannels(env: Env): AlertChannelsConfig {
+  const host = env.SMTP_HOST?.trim();
+  const to = list(env, "ALERT_EMAIL_TO");
+  const anySmtp = [
+    "SMTP_PORT",
+    "SMTP_SECURE",
+    "SMTP_USER",
+    "SMTP_PASS",
+    "SMTP_PASS_FILE",
+    "SMTP_FROM",
+  ].some((k) => (env[k] ?? "").trim() !== "");
+  let email: AlertChannelsConfig["email"] = null;
+  if (!host) {
+    if (anySmtp || to.length)
+      throw new ConfigError("SMTP_* or ALERT_EMAIL_TO are set but SMTP_HOST is missing");
+  } else {
+    if (!/^[A-Za-z0-9.-]{1,253}$/.test(host) && !/^\[[0-9a-fA-F:.]+\]$/.test(host))
+      throw new ConfigError("SMTP_HOST must be a host name or address");
+    const secRaw = (env.SMTP_SECURE ?? "").trim().toLowerCase();
+    let security: "tls" | "starttls" | "none";
+    if (["true", "tls", "ssl", "yes", "1"].includes(secRaw)) security = "tls";
+    else if (["", "false", "starttls", "no", "0"].includes(secRaw)) security = "starttls";
+    else if (secRaw === "none") security = "none";
+    else throw new ConfigError("SMTP_SECURE must be true (TLS), false/starttls or none");
+    const port = boundedInt(
+      env,
+      "SMTP_PORT",
+      security === "tls" ? 465 : security === "starttls" ? 587 : 25,
+      1,
+      65535,
+    );
+    const user = env.SMTP_USER?.trim() || null;
+    const pass = valueOrFile(env, "SMTP_PASS")?.replace(/\r?\n$/, "") ?? null;
+    if (!!user !== !!pass) throw new ConfigError("Set both SMTP_USER and SMTP_PASS, or neither");
+    if (pass && security === "none")
+      throw new ConfigError(
+        "SMTP_SECURE=none would send SMTP_PASS unencrypted; use TLS or STARTTLS",
+      );
+    const from = env.SMTP_FROM?.trim() ?? "";
+    const fromAddr = /<([^>]+)>\s*$/.exec(from)?.[1] ?? from;
+    if (!EMAIL.test(fromAddr) || from.length > 254 || /[\r\n]/.test(from))
+      throw new ConfigError('SMTP_FROM must be an e-mail address (optionally "Name <address>")');
+    if (to.length === 0) throw new ConfigError("SMTP_HOST is set but ALERT_EMAIL_TO is empty");
+    for (const t of to)
+      if (!EMAIL.test(t) || t.length > 254)
+        throw new ConfigError(`ALERT_EMAIL_TO contains an invalid address: ${t}`);
+    email = { host, port, security, user, pass, from, to };
+  }
+  const rawUrl = valueOrFile(env, "ALERT_WEBHOOK_URL")?.trim() || null;
+  if (rawUrl) {
+    let u: URL;
+    try {
+      u = new URL(rawUrl);
+    } catch {
+      throw new ConfigError("ALERT_WEBHOOK_URL must be an http(s) URL");
+    }
+    if (u.protocol !== "https:" && u.protocol !== "http:")
+      throw new ConfigError("ALERT_WEBHOOK_URL must be an http(s) URL");
+  }
+  return { email, webhookUrl: rawUrl };
+}
+
 export function loadConfig(env: Env = process.env): Config {
   const storageKey = parseStorageKey(env.RELAY_STORAGE_KEY);
   const oldStorageKeys = (env.RELAY_STORAGE_KEYS_OLD ?? "")
@@ -385,5 +466,6 @@ export function loadConfig(env: Env = process.env): Config {
       1,
       3600,
     ),
+    alerts: parseAlertChannels(env),
   };
 }

@@ -243,8 +243,14 @@ describe("schema migration v3 (ios-widgets)", () => {
         assert.ok(indexes.includes(name), name);
       assert.deepEqual(
         { ...(s2.db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get() ?? {}) },
-        { value: "3" },
+        { value: "4" },
       );
+      // Schema 4 adds the device aggregates and the alert state (additive tables).
+      for (const t of ["device_daily", "alert_state"])
+        assert.ok(
+          s2.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(t),
+          t,
+        );
       assert.throws(
         () => s2.db.prepare("UPDATE devices SET platform = 'nope'").run(),
         /CHECK constraint/,

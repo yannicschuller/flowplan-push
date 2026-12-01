@@ -12,6 +12,8 @@ import { generateRelayToken, hashRelayToken } from "./crypto/tokens.ts";
  *   - instance origin, platform, environment, bundle id, timestamps
  *   - blocked instance origins and (temporarily) blocked client IP ranges
  *   - daily delivery counters and per-minute/per-hour aggregates (no per-device data)
+ *   - daily device aggregates per instance, platform and environment (counts only)
+ *   - the state of operator alerts (one row per problem, no personal data)
  *   - operator settings (emergency pause), admin sessions (hashed ids) and the
  *     append-only admin audit log
  */
@@ -56,7 +58,7 @@ interface DeviceRow {
 }
 
 export const PLATFORMS: readonly Platform[] = ["ios", "ios-liveactivity", "ios-widgets", "android"];
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 /** The devices table; also used to rebuild it when the platform CHECK constraint grows. */
 function devicesTableSql(name: string): string {
@@ -162,7 +164,55 @@ CREATE TABLE IF NOT EXISTS stats_daily (
   count     INTEGER NOT NULL,
   PRIMARY KEY (day, platform, status)
 ) STRICT;
+CREATE TABLE IF NOT EXISTS device_daily (
+  day          TEXT NOT NULL,
+  instance     TEXT NOT NULL,
+  platform     TEXT NOT NULL,
+  environment  TEXT NOT NULL,
+  total        INTEGER NOT NULL DEFAULT 0,
+  active       INTEGER NOT NULL DEFAULT 0,
+  registered   INTEGER NOT NULL DEFAULT 0,
+  gone         INTEGER NOT NULL DEFAULT 0,
+  expired      INTEGER NOT NULL DEFAULT 0,
+  deleted      INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (day, instance, platform, environment)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS device_daily_instance ON device_daily (instance, day);
+CREATE TABLE IF NOT EXISTS alert_state (
+  key           TEXT PRIMARY KEY,
+  active        INTEGER NOT NULL,
+  since         INTEGER,
+  notified      INTEGER NOT NULL DEFAULT 0,
+  last_sent_at  INTEGER,
+  value         TEXT,
+  updated_at    INTEGER NOT NULL
+) STRICT;
 `;
+
+/** Days a device aggregate is kept: all instances together, and per instance. */
+export const DEVICE_DAILY_RETENTION_DAYS = 400;
+export const DEVICE_DAILY_INSTANCE_RETENTION_DAYS = 90;
+/** A device counts as active when it was used (sent to, or registered) within this window. */
+export const ACTIVE_DEVICE_SECONDS = 30 * 86400;
+
+export type DeviceChange = "registered" | "gone" | "expired" | "deleted";
+
+export interface DeviceDailyRow {
+  day: string;
+  platform: string;
+  environment: string;
+  total: number;
+  active: number;
+  registered: number;
+  gone: number;
+  expired: number;
+  deleted: number;
+}
+
+/** UTC calendar day (YYYY-MM-DD) of a Unix time in seconds. */
+export function utcDay(unixSeconds: number): string {
+  return new Date(unixSeconds * 1000).toISOString().slice(0, 10);
+}
 
 function aadFor(tokenHash: string): string {
   return `flowplan-push/device-token/v1|${tokenHash}`;
@@ -304,7 +354,11 @@ export class Store {
           now,
           expiresAt,
         );
-      return Number(del.changes);
+      const replaced = Number(del.changes);
+      // A registration that replaces one of the same device is a renewal, not a new device.
+      if (replaced === 0)
+        this.deviceChange(input.instance, input.platform, input.environment, "registered");
+      return replaced;
     });
     return { relayToken, expiresAt, replaced };
   }
@@ -333,13 +387,138 @@ export class Store {
   }
 
   deleteByRelayToken(relayToken: string): boolean {
-    return this.deleteByHash(hashRelayToken(relayToken));
+    return this.deleteByHash(hashRelayToken(relayToken), "deleted");
   }
 
-  deleteByHash(tokenHash: string): boolean {
-    return (
-      Number(this.db.prepare("DELETE FROM devices WHERE token_hash = ?").run(tokenHash).changes) > 0
+  /**
+   * Deletes one registration. `cause` only feeds the daily device aggregates:
+   * "gone" when the provider reported the token unregistered, "deleted" when
+   * the app unregistered.
+   */
+  deleteByHash(tokenHash: string, cause: "gone" | "deleted" = "deleted"): boolean {
+    const row = this.db
+      .prepare("DELETE FROM devices WHERE token_hash = ? RETURNING instance, platform, environment")
+      .get(tokenHash) as { instance: string; platform: string; environment: string } | undefined;
+    if (!row) return false;
+    this.safeDeviceChange(row.instance, row.platform, row.environment, cause);
+    return true;
+  }
+
+  // ---- daily device aggregates (counts only, no per-device rows) --------
+
+  /** Adds `n` to a change counter of today, for the instance and for all instances (''). */
+  deviceChange(
+    instance: string,
+    platform: string,
+    environment: string,
+    field: DeviceChange,
+    n = 1,
+  ): void {
+    const day = utcDay(this.now());
+    const stmt = this.db.prepare(
+      `INSERT INTO device_daily (day, instance, platform, environment, ${field}) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(day, instance, platform, environment) DO UPDATE SET ${field} = ${field} + excluded.${field}`,
     );
+    stmt.run(day, instance, platform, environment, n);
+    stmt.run(day, "", platform, environment, n);
+  }
+
+  /** deviceChange that never throws (statistics must not break deliveries). */
+  private safeDeviceChange(
+    instance: string,
+    platform: string,
+    environment: string,
+    field: DeviceChange,
+    n = 1,
+  ): void {
+    try {
+      this.deviceChange(instance, platform, environment, field, n);
+    } catch {
+      // ignore: only the aggregate is lost
+    }
+  }
+
+  /**
+   * Writes today's totals (registered and active devices) per instance,
+   * platform and environment, and for all instances. Runs hourly, so the
+   * row of a finished day holds its last snapshot.
+   */
+  snapshotDevices(): void {
+    const now = this.now();
+    const day = utcDay(now);
+    const rows = this.db
+      .prepare(
+        `SELECT instance, platform, environment, COUNT(*) AS total,
+                SUM(CASE WHEN last_used_at >= ? THEN 1 ELSE 0 END) AS active
+         FROM devices GROUP BY instance, platform, environment`,
+      )
+      .all(now - ACTIVE_DEVICE_SECONDS) as Array<{
+      instance: string;
+      platform: string;
+      environment: string;
+      total: number;
+      active: number;
+    }>;
+    const up = this.db.prepare(
+      `INSERT INTO device_daily (day, instance, platform, environment, total, active) VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(day, instance, platform, environment) DO UPDATE SET total = excluded.total, active = excluded.active`,
+    );
+    const global = new Map<string, { total: number; active: number }>();
+    this.tx(() => {
+      this.db.prepare("UPDATE device_daily SET total = 0, active = 0 WHERE day = ?").run(day);
+      for (const r of rows) {
+        up.run(day, r.instance, r.platform, r.environment, r.total, r.active);
+        const k = `${r.platform}\t${r.environment}`;
+        const g = global.get(k) ?? { total: 0, active: 0 };
+        g.total += r.total;
+        g.active += r.active;
+        global.set(k, g);
+      }
+      for (const [k, g] of global) {
+        const [platform, environment] = k.split("\t") as [string, string];
+        up.run(day, "", platform, environment, g.total, g.active);
+      }
+    });
+  }
+
+  /** Drops device aggregates past their retention (all instances: 400 days, per instance: 90). */
+  pruneDeviceDaily(): void {
+    const now = this.now();
+    this.db
+      .prepare("DELETE FROM device_daily WHERE instance = '' AND day < ?")
+      .run(utcDay(now - DEVICE_DAILY_RETENTION_DAYS * 86400));
+    this.db
+      .prepare("DELETE FROM device_daily WHERE instance != '' AND day < ?")
+      .run(utcDay(now - DEVICE_DAILY_INSTANCE_RETENTION_DAYS * 86400));
+  }
+
+  /** Daily device rows of the last `days` days (today included); instance '' = all. */
+  deviceDaily(instance: string, days: number): DeviceDailyRow[] {
+    const from = utcDay(this.now() - (days - 1) * 86400);
+    return this.db
+      .prepare(
+        `SELECT day, platform, environment, total, active, registered, gone, expired, deleted
+         FROM device_daily WHERE instance = ? AND day >= ? ORDER BY day`,
+      )
+      .all(instance, from) as unknown as DeviceDailyRow[];
+  }
+
+  /** Counts of the devices a DELETE will remove, grouped for the aggregates. */
+  private groupedDevices(
+    where: string,
+    ...params: Array<string | number>
+  ): Array<{ instance: string; platform: string; environment: string; n: number }> {
+    return this.db
+      .prepare(
+        `SELECT instance, platform, environment, COUNT(*) AS n FROM devices WHERE ${where}
+         GROUP BY instance, platform, environment`,
+      )
+      .all(...params) as Array<{
+      instance: string;
+      platform: string;
+      environment: string;
+      n: number;
+    }>;
   }
 
   /** Extends the expiry after a successful send (throttled to one write per hour). */
@@ -362,7 +541,11 @@ export class Store {
     this.db
       .prepare("DELETE FROM blocked_instances WHERE expires_at IS NOT NULL AND expires_at <= ?")
       .run(now);
-    return Number(this.db.prepare("DELETE FROM devices WHERE expires_at <= ?").run(now).changes);
+    return this.tx(() => {
+      for (const g of this.groupedDevices("expires_at <= ?", now))
+        this.deviceChange(g.instance, g.platform, g.environment, "expired", g.n);
+      return Number(this.db.prepare("DELETE FROM devices WHERE expires_at <= ?").run(now).changes);
+    });
   }
 
   // ---- blocklist -------------------------------------------------------
@@ -517,7 +700,11 @@ export class Store {
   }
 
   deleteInstanceDevices(origin: string): number {
-    return Number(this.db.prepare("DELETE FROM devices WHERE instance = ?").run(origin).changes);
+    return this.tx(() => {
+      for (const g of this.groupedDevices("instance = ?", origin))
+        this.deviceChange(g.instance, g.platform, g.environment, "deleted", g.n);
+      return Number(this.db.prepare("DELETE FROM devices WHERE instance = ?").run(origin).changes);
+    });
   }
 
   // ---- stats -----------------------------------------------------------

@@ -13,6 +13,13 @@ import { truncateIp } from "./log.ts";
  * known and authenticated or registered, per instance. So the numbers survive
  * restarts; at most the last flush interval is lost on a crash.
  *
+ * Kinds (key in brackets; "global" = only instance ""):
+ *   msg [status], reg [platform], auth [reason], rl [scope], refused [what]
+ *   msgp [platform:status] global
+ *   err [provider:status:reason] global – provider reasons of gone/invalid/error
+ *   lat [provider:bucket] global, latsum [provider] global (sum of ms) – provider
+ *     response times as a fixed-bucket histogram (LATENCY_BUCKETS_MS)
+ *
  * Nothing per device is stored here. Recent events (for the instance detail
  * page) live only in memory and carry hashed short device ids, never tokens.
  */
@@ -32,6 +39,54 @@ export const MESSAGE_STATUSES = [
   "rate_limited",
   "error",
 ] as const;
+
+export type Provider = "apns" | "fcm";
+
+/** Provider a platform is delivered through ("none" for messages that never got that far). */
+export function providerOf(platform: string): Provider | "none" {
+  if (platform === "android") return "fcm";
+  if (platform.startsWith("ios")) return "apns";
+  return "none";
+}
+
+/**
+ * Upper bounds (ms) of the latency histogram buckets; one more bucket holds
+ * everything slower. Fixed, so percentiles can be computed from any sum of rows.
+ */
+export const LATENCY_BUCKETS_MS = [
+  10, 25, 50, 75, 100, 150, 200, 300, 400, 600, 800, 1000, 1500, 2000, 3000, 5000, 10000,
+] as const;
+
+export function latencyBucket(ms: number): number {
+  for (let i = 0; i < LATENCY_BUCKETS_MS.length; i++) {
+    if (ms <= (LATENCY_BUCKETS_MS[i] as number)) return i;
+  }
+  return LATENCY_BUCKETS_MS.length;
+}
+
+/**
+ * Provider reasons that mean the relay's own credentials are refused (APNs
+ * auth key, FCM service account), not a problem of a single device.
+ */
+export const CREDENTIAL_REASONS: Record<Provider, readonly string[]> = {
+  apns: [
+    "InvalidProviderToken",
+    "ExpiredProviderToken",
+    "MissingProviderToken",
+    "BadCertificate",
+    "BadCertificateEnvironment",
+    "Forbidden",
+    "TopicDisallowed",
+  ],
+  fcm: ["UNAUTHENTICATED", "PERMISSION_DENIED", "THIRD_PARTY_AUTH_ERROR", "oauth_token_rejected"],
+};
+
+/** Provider reasons go into a statistics key: a short token, anything else is "other". */
+export function reasonKey(reason: string | undefined): string {
+  if (!reason) return "unknown";
+  const r = reason.replace(/\s+/g, "_");
+  return /^[A-Za-z0-9_.-]{1,48}$/.test(r) ? r : "other";
+}
 
 /** Stable, non-reversible short id for a registration (derived from the relay-token hash). */
 export function shortDeviceId(tokenHash: string): string {
@@ -55,6 +110,8 @@ export interface ProviderHealth {
   lastOkAt: number | null;
   lastErrorAt: number | null;
   lastErrorReason: string | null;
+  /** Failed deliveries (status error) since the last success; in memory only. */
+  errorStreak: number;
 }
 
 /** Events the relay reports. All methods must be cheap and must never throw. */
@@ -66,6 +123,8 @@ export interface RelayEventSink {
   sendCompleted(e: { instance: string; ip: string; results: Record<string, number> }): void;
   deviceGone(e: { instance: string; platform: string; deviceId: string }): void;
   refused(e: { what: "ip_blocked" | "instance_blocked" | "paused"; instance: string | null }): void;
+  /** Duration of one provider call (including its single retry), in milliseconds. */
+  providerLatency(e: { provider: Provider; ms: number }): void;
 }
 
 export const noopEventSink: RelayEventSink = {
@@ -76,6 +135,7 @@ export const noopEventSink: RelayEventSink = {
   sendCompleted() {},
   deviceGone() {},
   refused() {},
+  providerLatency() {},
 };
 
 type Row = { key: string; n: number };
@@ -103,6 +163,7 @@ export class StatsCollector implements RelayEventSink {
       lastOkAt: null,
       lastErrorAt: null,
       lastErrorReason: null,
+      errorStreak: 0,
     });
     this.providers = { apns: p(opts.apns), fcm: p(opts.fcm) };
     if (opts.autoFlush !== false) {
@@ -131,6 +192,16 @@ export class StatsCollector implements RelayEventSink {
     add("");
     if (instance) add(instance);
     if (this.pending.size >= MAX_PENDING_KEYS) this.safeFlush();
+  }
+
+  /** Writes pending deltas (never throws), so queries see everything counted so far. */
+  sync(): void {
+    this.safeFlush();
+  }
+
+  /** Current time in ms (the collector's clock; injectable in tests). */
+  nowMillis(): number {
+    return this.nowMs();
   }
 
   private safeFlush(): void {
@@ -212,18 +283,28 @@ export class StatsCollector implements RelayEventSink {
   message(e: { instance: string; platform: string; status: string; reason?: string }): void {
     this.count("msg", e.status, e.instance);
     this.count("msgp", `${e.platform}:${e.status}`, null);
-    const provider =
-      e.platform === "android"
-        ? this.providers.fcm
-        : e.platform.startsWith("ios")
-          ? this.providers.apns
-          : null;
-    if (!provider) return;
+    const prov = providerOf(e.platform);
+    if (e.status === "error" || e.status === "invalid" || e.status === "gone") {
+      this.count("err", `${prov}:${e.status}:${reasonKey(e.reason)}`, null);
+    }
+    if (prov === "none") return;
+    const provider = this.providers[prov];
+    if (e.status === "ok" || e.status === "gone") {
+      // The provider answered for the device: it is reachable and accepts our credentials.
+      provider.errorStreak = 0;
+    }
     if (e.status === "ok") provider.lastOkAt = this.nowMs();
     if (e.status === "error") {
       provider.lastErrorAt = this.nowMs();
       provider.lastErrorReason = (e.reason ?? "unknown").slice(0, 80);
+      provider.errorStreak++;
     }
+  }
+
+  providerLatency(e: { provider: Provider; ms: number }): void {
+    if (!Number.isFinite(e.ms) || e.ms < 0) return;
+    this.count("lat", `${e.provider}:${latencyBucket(e.ms)}`, null);
+    this.count("latsum", e.provider, null, Math.round(e.ms));
   }
 
   registration(e: { instance: string; platform: string; deviceId: string; ip: string }): void {

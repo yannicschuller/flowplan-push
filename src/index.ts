@@ -42,6 +42,7 @@ app.server.listen(config.port, config.host, () => {
     admin: config.admin
       ? { issuer: config.admin.issuer, ipRestricted: !!config.admin.allowedIps }
       : false,
+    alerts: { email: !!config.alerts.email, webhook: !!config.alerts.webhookUrl },
   });
 });
 

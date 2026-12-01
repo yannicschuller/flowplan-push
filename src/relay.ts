@@ -23,7 +23,7 @@ import { buildApnsRequest, buildFcmMessage } from "./push/build.ts";
 import type { FcmClient } from "./push/fcm.ts";
 import type { DeliveryResult } from "./push/types.ts";
 import { TokenBucketLimiter } from "./ratelimit.ts";
-import { noopEventSink, type RelayEventSink, shortDeviceId } from "./stats.ts";
+import { noopEventSink, type Provider, type RelayEventSink, shortDeviceId } from "./stats.ts";
 
 export interface HttpResult {
   status: number;
@@ -412,7 +412,7 @@ export class Relay {
       }
       if (res.status === "ok") this.d.store.touch(rec);
       if (res.status === "gone") {
-        this.d.store.deleteByHash(rec.tokenHash);
+        this.d.store.deleteByHash(rec.tokenHash, "gone");
         this.events.deviceGone({
           instance,
           platform: rec.platform,
@@ -453,11 +453,29 @@ export class Relay {
       if (!this.d.fcm) return { status: "error", reason: "fcm_not_configured" };
       const built = buildFcmMessage(msg, rec, deviceToken);
       if (!built.ok) return { status: "invalid", reason: "type_mismatch" };
-      return this.d.fcm.send(built.request);
+      const fcm = this.d.fcm;
+      return this.timed("fcm", () => fcm.send(built.request));
     }
     if (!this.d.apns) return { status: "error", reason: "apns_not_configured" };
     const built = buildApnsRequest(msg, rec, deviceToken, nowSeconds);
     if (!built.ok) return { status: "invalid", reason: "type_mismatch" };
-    return this.d.apns.send(built.request);
+    const apns = this.d.apns;
+    return this.timed("apns", () => apns.send(built.request));
+  }
+
+  /**
+   * Measures one provider call (with its single retry) for the latency
+   * histogram. Calls answered locally without a request are not measured.
+   */
+  private async timed(
+    provider: Provider,
+    call: () => Promise<DeliveryResult>,
+  ): Promise<DeliveryResult> {
+    const start = performance.now();
+    const res = await call();
+    if (res.reason !== "PayloadTooLarge" && res.reason !== "closed") {
+      this.events.providerLatency({ provider, ms: performance.now() - start });
+    }
+    return res;
   }
 }

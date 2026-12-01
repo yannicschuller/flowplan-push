@@ -391,10 +391,36 @@ What it shows, refreshed every 5 seconds:
   refused requests (blocked instance or IP, paused).
 - **Registrations**: total, per platform, new in the last 24 hours, number of instances.
 - **Top instances** by volume: messages in the last hour and 24 hours, devices, error rate,
-  last seen, blocked state. Each has a **detail page** with devices per platform and
-  environment, results over 1 h / 24 h / 30 days, hourly sparkline, auth failures, rate-limit
-  hits and recent events. Events are anonymized: hashed 10-character device ids, IPs truncated
-  to /24 (IPv4) or /48 (IPv6), never tokens or payloads.
+  last seen, blocked state. Each has a **detail page** (also linked from the notable instances
+  and the blocked list) with devices per platform and environment, results over 1 h / 24 h /
+  30 days, its **history** over 24 h / 7 / 30 days (messages by result, active devices by
+  platform, new and removed devices per day), last message and last device activity, auth
+  failures, rate-limit hits, recent events and the block / delete actions. Events are
+  anonymized: hashed 10-character device ids, IPs truncated to /24 (IPv4) or /48 (IPv6), never
+  tokens or payloads.
+- **Notable instances**: instances with a high error rate (default ≥ 20 % in 24 h with at
+  least 20 messages), a sudden jump in volume (last hour above 5× the median of its hourly
+  volume over the previous 7 days, at least 50 messages) or silent for some days (default 3)
+  after having sent, while devices are still registered. Thresholds are set on the Alerts page.
+- **Trends** with a range switch **1 h / 24 h / 7 days / 30 days** (1 h per minute, 24 h and 7
+  days per hour, 30 days per 6 hours), as server-rendered SVG charts (no chart library, no
+  script; hover a bar or point for its exact numbers; the charts are rendered when the page
+  loads, unlike the live counters):
+  - messages by result (stacked bars);
+  - **delivery rate** per provider (APNs vs FCM): delivered ÷ handed to the provider (`ok`,
+    `gone`, `invalid`, `error`; `forbidden` and `rate_limited` never reach a provider);
+  - **provider response time** p50 and p95 per provider (each APNs/FCM call, including its one
+    retry);
+  - **failures by reason** per provider (the provider's reason of `error` and `invalid`, top
+    five plus "other"); credential errors (APNs key, FCM service account) are shown in red and
+    counted separately;
+  - **devices**: active devices (used within 30 days) per platform, new and removed devices per
+    day (removed = `gone` from the provider, mostly uninstalled apps; expired after 180 days
+    unused; unregistered by the app or deleted by an admin), and a table per platform and
+    environment (production/sandbox). Daily granularity: 7 days for the short ranges, 30 days
+    for the 30-day range.
+- **Alerts** page: alert channels (configured or not, never the secrets), the current state of
+  every alert rule, the rule and notable-instance thresholds, and **Send test alert**.
 - **Blocked instances** and **blocked IP ranges** with reason, time, expiry and who blocked
   them; the **audit log** of every admin action.
 
@@ -554,14 +580,27 @@ but match none of the rules get "not authorized"; the attempt is in the audit lo
 passkeys) for the admin accounts at the identity provider, bind the OIDC application to an
 admin group there as well, and prefer `ADMIN_SUBJECTS` or groups over e-mail addresses.
 
-**Statistics storage**: counters are kept per minute for 2 hours and per hour for 30 days in
-`relay.db` (tables `stats_minute`, `stats_hourly`), written every 10 seconds, so they survive
-restarts. Provider health and the recent events of the detail page are kept in memory only and
-start empty after a restart.
+**Statistics storage and privacy.** Only aggregates are stored, per instance, platform,
+environment, provider and time: no per-device analytics, no new per-device data, no IP addresses.
 
-**Endpoints** (all under `/admin`): `GET /admin` (dashboard or sign-in page), `GET /admin/login`,
-`GET /admin/callback`, `POST /admin/logout`, `GET /admin/instance?origin=…`,
-`GET /admin/audit`, `POST /admin/action`, `GET /admin/api/summary`,
+| Table | What | Kept |
+| --- | --- | --- |
+| `stats_minute` | counters per minute: messages by result, registrations, auth failures, rate-limit hits, refusals; for all instances also messages per platform and result, provider reasons of failures (`apns:error:InvalidProviderToken`, …) and the provider latency histogram (fixed buckets 10 ms … 10 s, plus the sum) | 2 hours |
+| `stats_hourly` | the same counters per hour | 30 days |
+| `device_daily` | per day, instance, platform and environment: registered and active devices (snapshot, refreshed hourly) and the counts of new, gone, expired and unregistered/deleted devices | 400 days for all instances together, 90 days per instance |
+| `alert_state` | one row per alert rule: active, since, last alert sent, current value | while the rule exists |
+| `settings` | thresholds of the alerts and notable instances (no secrets) | until changed |
+
+The counters are written every 10 seconds, so they survive restarts; old rows are pruned
+hourly. Latency percentiles are computed from the histogram, never from single requests.
+Provider health and the recent events of the detail page are kept in memory only and start
+empty after a restart. All queries are bounded by their range and use the tables' keys or
+indexes. Device history starts with the upgrade that introduced `device_daily` (schema 4).
+
+**Endpoints** (all under `/admin`): `GET /admin?range=1h|24h|7d|30d` (dashboard or sign-in page), `GET /admin/login`,
+`GET /admin/callback`, `POST /admin/logout`, `GET /admin/instance?origin=…&range=24h|7d|30d`,
+`GET /admin/audit`, `POST /admin/action`, `GET /admin/alerts`, `POST /admin/alerts` (save
+thresholds), `POST /admin/alerts/test`, `GET /admin/api/summary`,
 `GET /admin/api/instance?origin=…` (JSON for the live refresh, session required),
 `GET /admin/assets/admin.js|admin.css|icon.svg|fonts/*.woff2` (`?v=<content hash>`).
 
@@ -634,10 +673,49 @@ within 30 days, or when they next start with a changed token.
   signatures (sensitive field names are redacted as a second line of defence). IP addresses
   are logged truncated (/24, /48). `LOG_LEVEL=debug|info|warn|error`.
 
+**Alerts.** The relay can alert by e-mail (SMTP) and/or a webhook. Both are off until
+configured in the environment ([reference](#configuration-reference)): e-mail needs
+`SMTP_HOST`, `SMTP_FROM` and `ALERT_EMAIL_TO` (plus `SMTP_USER`/`SMTP_PASS` if your server
+needs a login), the webhook `ALERT_WEBHOOK_URL`. Secrets come only from the environment
+(`SMTP_PASS_FILE`, `ALERT_WEBHOOK_URL_FILE` for mounted secrets); the admin shows only whether
+a channel is configured, never the password or the URL (Discord and ntfy URLs contain tokens).
+Everything else is set on the dashboard's **Alerts** page, and every change is in the audit log:
+
+| Rule | Fires when (defaults) |
+| --- | --- |
+| Provider failing | APNs or FCM: 10 deliveries in a row failed with status `error`, without a success (only for a configured provider) |
+| Error rate | more than 10 % of all messages had status `error` over 15 minutes, with at least 20 messages |
+| Credentials refused | at least 1 delivery in 15 minutes refused because of the relay's own credentials: APNs `InvalidProviderToken`, `ExpiredProviderToken`, `MissingProviderToken`, `BadCertificate*`, `Forbidden`, `TopicDisallowed`; FCM `UNAUTHENTICATED`, `PERMISSION_DENIED`, `THIRD_PARTY_AUTH_ERROR`, or Google refusing the service account's OAuth token |
+| Auth failures | at least 200 failed send authentications (bad signature, stale timestamp, unknown key, replay) in 10 minutes |
+
+Rules are evaluated every minute. A problem that starts sends **one** alert; while it lasts,
+nothing more. When it is over, a **resolved** message follows. A problem that comes back
+within the **cooldown** (default 60 minutes after the last alert) is recorded but not sent
+again (and gets no resolved message). The state is kept in the database, so a restart neither
+repeats nor forgets an alert. Each rule can be switched off, and each channel too.
+
+Webhook formats (chosen on the Alerts page):
+
+- **JSON** (generic): `POST` with `{"source":"flowplan-push","relay":…,"event":"firing"|"resolved"|"test","key":"error_rate","severity":"critical"|"warning"|"info","title":…,"text":…,"at":"<ISO time>"}`.
+- **Discord**: a channel webhook URL (`https://discord.com/api/webhooks/…`); one embed per
+  alert, mentions disabled.
+- **ntfy**: a topic URL (`https://ntfy.sh/<topic>` or your own server); the text as body,
+  `Title`, `Priority` (5 critical, 4 warning, 3 resolved/test), `Tags` and `Click` headers.
+  For a protected topic, put the access token into the URL's query (`?auth=…`) only if your
+  server supports it, or use an ntfy server reachable without a token from the relay.
+
+E-mail: `SMTP_SECURE=false` (default) uses port 587 and **requires** STARTTLS, `true` uses
+implicit TLS on 465, `none` sends without TLS and is meant for a mail relay on the same host or
+private network only (refused together with `SMTP_PASS`). TLS 1.2 or newer, 10 s connect
+timeout. Alerts contain counts, problem names and links to the dashboard, never device data,
+tokens or IP addresses; failures are logged with an error code only. **Send test alert** on the
+Alerts page sends to every configured channel (even if switched off) and records the result in
+the audit log.
+
 **Upgrading.** Push to `main` → CI tests and publishes the image → redeploy (pull the new image
 and restart the container). The database schema migrates itself on start (schema 3 rebuilds the `devices` table once to
 allow the `ios-widgets` platform; registrations are kept, and older images still run on the
-migrated database). Pin a commit tag (`:sha-abc1234`) if you want
+migrated database; schema 4 only adds the tables `device_daily` and `alert_state`). Pin a commit tag (`:sha-abc1234`) if you want
 controlled rollouts. Roll back by deploying the previous tag.
 
 **Scaling.** One container is plenty for this workload. Rate limits and the replay cache live in
@@ -695,10 +773,18 @@ origins. **Never enable this on a public relay.**
 | `ADMIN_OIDC_RP_LOGOUT` | no | `true` | Also end the session at the provider (`end_session_endpoint`) on logout |
 | `ADMIN_SESSION_IDLE_MINUTES` | no | `30` | Sign-out after this many minutes without a click (5–1440); the live refresh of an open page does not count |
 | `ADMIN_SESSION_MAX_HOURS` | no | `8` | Sign-out after this many hours at the latest (1–168) |
+| `SMTP_HOST` | for e-mail alerts | – | SMTP server; unset = no e-mail alerts |
+| `SMTP_PORT` | no | `587` (`465` with `SMTP_SECURE=true`, `25` with `none`) | SMTP port |
+| `SMTP_SECURE` | no | `false` | `false`/`starttls`: STARTTLS required; `true`: implicit TLS; `none`: no TLS (local mail relay only, not with `SMTP_PASS`) |
+| `SMTP_USER` / `SMTP_PASS` / `SMTP_PASS_FILE` | no | – | SMTP login (both or neither) |
+| `SMTP_FROM` | with `SMTP_HOST` | – | Sender, `relay@example.com` or `Push relay <relay@example.com>` |
+| `ALERT_EMAIL_TO` | with `SMTP_HOST` | – | Comma-separated alert recipients |
+| `ALERT_WEBHOOK_URL` / `ALERT_WEBHOOK_URL_FILE` | for webhook alerts | – | http(s) URL that alerts are POSTed to (JSON, Discord or ntfy, chosen in the admin). Treated as a secret: never shown or logged |
 
 If APNs or FCM is not configured, the relay starts anyway and answers `error` for messages to
 that platform. If only half of a platform's settings is given (for example a key without a key
-ID or Team ID), the relay refuses to start. The same applies to an incomplete admin
+ID or Team ID), the relay refuses to start, as it does for incomplete alert settings (for
+example `ALERT_EMAIL_TO` without `SMTP_HOST`, or `SMTP_HOST` without `SMTP_FROM`). The same applies to an incomplete admin
 configuration: an issuer without client ID or without any of `ADMIN_EMAILS`, `ADMIN_SUBJECTS`,
 `ADMIN_GROUPS`, a non-https issuer, an http `RELAY_PUBLIC_URL` other than localhost, or `ADMIN_*`
 variables without `ADMIN_OIDC_ISSUER`.
@@ -748,7 +834,7 @@ Requires Node 22.18+ (TypeScript runs natively through type stripping).
 
 ```sh
 npm ci
-npm test            # node:test, ~220 tests incl. mock APNs (HTTP/2), FCM and OIDC provider
+npm test            # node:test, ~270 tests incl. mock APNs (HTTP/2), FCM, OIDC provider, SMTP and webhooks
 npm run lint        # Biome
 npm run typecheck
 npm run build       # → dist/
@@ -761,7 +847,7 @@ Layout:
 src/
   index.ts            entry point (config, HTTP server, shutdown)
   cli.ts              admin CLI
-  admin/              admin dashboard: OIDC client (jose), sessions, authorization, actions + audit log, views
+  admin/              admin dashboard: OIDC client (jose), sessions, authorization, actions + audit log, views, SVG charts
   config.ts           environment parsing and validation
   relay.ts            protocol logic: register, unregister, send
   protocol.ts         request schemas and limits (zod)
@@ -773,6 +859,9 @@ src/
   push/               APNs (HTTP/2, ES256 JWT) and FCM v1 (OAuth2 RS256 JWT) clients, payload building
   db.ts               SQLite (node:sqlite) storage
   stats.ts            per-minute/per-hour statistics for the dashboard (SQLite, 30 days)
+  analytics.ts        range queries, delivery rate, reasons, latency percentiles, devices, notable instances
+  alerts.ts, notify.ts  alert rules and state; e-mail (nodemailer) and webhook delivery
+  settings.ts         alert and notable-instance thresholds (validated, stored in settings)
   metrics.ts, log.ts, ratelimit.ts, version.ts
 assets/               logo and fonts of the admin dashboard (see Third-party notices)
 examples/instance.ts  reference instance/device implementation (signing, E2E encryption)
