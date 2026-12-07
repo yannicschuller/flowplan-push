@@ -54,7 +54,7 @@ async function startDistributor(status = 201) {
   const port = (server.address() as AddressInfo).port;
   return {
     calls,
-    endpoint: (path = "/up/abc123") => `http://localhost:${port}${path}`,
+    endpoint: (path = "/up/abc123") => `http://127.0.0.1:${port}${path}`,
     answer(next: number) {
       answer = next;
     },
