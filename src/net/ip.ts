@@ -60,6 +60,9 @@ const v4AlwaysBlocked = new BlockList();
 v4AlwaysBlocked.addSubnet("0.0.0.0", 8, "ipv4");
 v4AlwaysBlocked.addSubnet("224.0.0.0", 4, "ipv4");
 v4AlwaysBlocked.addSubnet("240.0.0.0", 4, "ipv4");
+const v6Loopback = new BlockList();
+v6Loopback.addAddress("::1", "ipv6");
+
 const v6AlwaysBlocked = new BlockList();
 v6AlwaysBlocked.addAddress("::", "ipv6");
 v6AlwaysBlocked.addSubnet("ff00::", 8, "ipv6");
@@ -134,6 +137,9 @@ export function isAllowedAddress(addr: string, allowPrivate: boolean): boolean {
   const family = isIP(addr);
   if (family === 0 || addr.includes("%")) return false;
   if (family === 4) return !v4AlwaysBlocked.check(addr, "ipv4");
+  // The IPv6 loopback (where "localhost" often resolves first) is not an
+  // IPv4-compatible address, even though its last bytes read as 0.0.0.1.
+  if (v6Loopback.check(addr, "ipv6")) return true;
   const v4 = embeddedIPv4(addr);
   if (v4 !== null && v4AlwaysBlocked.check(v4, "ipv4")) return false;
   return !v6AlwaysBlocked.check(addr, "ipv6");

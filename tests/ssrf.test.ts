@@ -68,6 +68,9 @@ describe("address policy", () => {
   it("ALLOW_PRIVATE_INSTANCES allows private but never unspecified/multicast", () => {
     assert.ok(isAllowedAddress("127.0.0.1", true));
     assert.ok(isAllowedAddress("10.1.2.3", true));
+    assert.ok(isAllowedAddress("::1", true));
+    assert.ok(isAllowedAddress("0:0:0:0:0:0:0:1", true));
+    assert.ok(!isAllowedAddress("::1", false));
     assert.ok(!isAllowedAddress("0.0.0.0", true));
     assert.ok(!isAllowedAddress("224.0.0.1", true));
     assert.ok(!isAllowedAddress("::", true));
