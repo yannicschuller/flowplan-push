@@ -265,3 +265,108 @@ describe("UnifiedPush", () => {
     assert.equal(reg.status, 400);
   });
 });
+
+// PROTOCOL §6.13 (v1.4): the end of a ring (answered elsewhere, declined,
+// the caller hung up, the call ended) – phones stop ringing at once.
+describe("end of a ring (call_end)", () => {
+  const ended = (to: string, extra: Record<string, unknown> = {}) => ({
+    to,
+    type: "call_end",
+    payload: payload(),
+    collapseId: "call-1",
+    priority: "high",
+    ttl: 60,
+    ...extra,
+  });
+
+  it("carries only the encrypted payload", () => {
+    const m = { to: "A".repeat(43), type: "call_end", payload: payload() };
+    assert.ok(messageSchema.safeParse(m).success);
+    assert.ok(messageSchema.safeParse({ ...m, collapseId: "call-1", ttl: 60 }).success);
+    assert.ok(!messageSchema.safeParse({ ...m, payload: null }).success);
+    assert.ok(!messageSchema.safeParse({ ...m, category: "default" }).success);
+    assert.ok(!messageSchema.safeParse({ ...m, badge: 1 }).success);
+    assert.ok(!messageSchema.safeParse({ ...m, call: true }).success);
+  });
+
+  it("goes to the PushKit token as a VoIP push marked ended", async () => {
+    relay = await startRelay();
+    const voip = apnsToken();
+    const ios = await relay.registerIos({ voipToken: voip });
+    const r = await relay.send([ended(ios.relayToken)]);
+    assert.deepEqual(r.json, { results: [{ status: "ok" }] });
+    const call = relay.apnsMock?.calls.at(-1);
+    assert.equal(call?.headers[":path"], `/3/device/${voip}`);
+    assert.equal(call?.headers["apns-push-type"], "voip");
+    assert.equal(call?.headers["apns-collapse-id"], "call-1");
+    assert.equal(call?.body.call, 1);
+    assert.equal(call?.body.ended, 1);
+    assert.equal(call?.body.aps, undefined);
+  });
+
+  it("without a VoIP token is a background push, never an alert", async () => {
+    relay = await startRelay();
+    const ios = await relay.registerIos();
+    await relay.send([ended(ios.relayToken)]);
+    const call = relay.apnsMock?.calls.at(-1);
+    assert.equal(call?.headers[":path"], `/3/device/${ios.deviceToken}`);
+    assert.equal(call?.headers["apns-push-type"], "background");
+    assert.equal(call?.headers["apns-priority"], "5");
+    assert.deepEqual(call?.body.aps, { "content-available": 1 });
+    assert.equal(call?.body.ended, 1);
+  });
+
+  it("falls back to the background push when the VoIP token is gone", async () => {
+    relay = await startRelay();
+    const voip = apnsToken();
+    const ios = await relay.registerIos({ voipToken: voip });
+    relay.apnsMock?.setResponder((c) =>
+      String(c.headers[":path"]).endsWith(voip)
+        ? { status: 410, reason: "Unregistered" }
+        : { status: 200 },
+    );
+    const r = await relay.send([ended(ios.relayToken)]);
+    assert.deepEqual(r.json, { results: [{ status: "ok" }] });
+    assert.equal(relay.apnsMock?.calls.at(-1)?.headers["apns-push-type"], "background");
+    assert.equal(relay.store.findByRelayToken(ios.relayToken)?.voipTokenEnc, null);
+  });
+
+  it("is a high-priority data message of type call_end on Android", async () => {
+    relay = await startRelay();
+    const android = await relay.registerAndroid();
+    await relay.send([ended(android.relayToken)]);
+    const sent = JSON.parse(relay.fcmMock?.sendCalls.at(-1)?.body ?? "{}");
+    assert.equal(sent.message.data.type, "call_end");
+    assert.equal(sent.message.data.collapseId, "call-1");
+    assert.equal(sent.message.android.priority, "HIGH");
+  });
+
+  it("reaches a UnifiedPush endpoint as type call_end", async () => {
+    distributor = await startDistributor();
+    relay = await startRelay({ unifiedPush: new UnifiedPushClient({ allowPrivate: true }) });
+    const reg = await relay.register({
+      platform: "unifiedpush",
+      token: distributor.endpoint(),
+      bundleId: BUNDLE,
+      instance: INSTANCE,
+    });
+    const r = await relay.send([ended(String(reg.json?.relayToken))]);
+    assert.deepEqual(r.json, { results: [{ status: "ok" }] });
+    const body = JSON.parse(distributor.calls.at(-1)?.body ?? "{}");
+    assert.equal(body.type, "call_end");
+    assert.equal(distributor.calls.at(-1)?.headers.urgency, "high");
+  });
+
+  it("is invalid for Live Activity and widget registrations", async () => {
+    relay = await startRelay();
+    const live = await relay.register({
+      platform: "ios-liveactivity",
+      token: apnsToken(),
+      environment: "production",
+      bundleId: BUNDLE,
+      instance: INSTANCE,
+    });
+    const r = await relay.send([ended(String(live.json?.relayToken))]);
+    assert.deepEqual(r.json, { results: [{ status: "invalid" }] });
+  });
+});

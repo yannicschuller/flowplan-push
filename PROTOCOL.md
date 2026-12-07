@@ -87,7 +87,7 @@ instance (→ status `forbidden`, the token is not revealed to exist).
 ```
 Message = {
   "to": "<relayToken>",
-  "type": "alert" | "background" | "liveactivity" | "widgets",   // widgets: §6.11
+  "type": "alert" | "background" | "liveactivity" | "widgets" | "call_end",   // widgets: §6.11, call_end: §6.13
   "payload": "<base64url ciphertext, ≤ 3000 bytes decoded>",   // alert/background
   "category": "task" | "comment" | "default" | null,            // iOS action buttons / Android actions
   "collapseId": "<≤ 64 chars>" | null,                           // replaces an earlier notification
@@ -265,3 +265,39 @@ Decided after the first relay implementation; all three sides implement these.
       retry, then `error`. An endpoint on a private address, or not https,
       is `invalid` (the registration stays). Operators can switch UnifiedPush
       off (`UNIFIEDPUSH=off`): registrations are then refused with `400`.
+13. **End of a ring (v1.4, flowplan#955)**. Additive: nothing changes for
+    instances and apps that do not use it. A relay without this version
+    answers `invalid` for the type (the instance must not treat that answer
+    to a `call_end` as a reason to drop the device's registration, §6.3 does
+    not apply to it).
+    - *When*: the instance tells a person's phones that a ring is over – the
+      call was answered on another device, declined (on any of their
+      devices, or by everyone rung), the caller hung up before anyone
+      answered, or the call ended – so they stop ringing at once instead of
+      after the ring's `ttl`.
+    - *Message*: `{ "to", "type": "call_end", "payload", "collapseId"?,
+      "priority"?, "ttl"? }`. `payload` is required and end-to-end encrypted
+      like an alert's (§4); its plaintext's `data` is
+      `{ "type": "call_end", "call": "<call id>", "context": "<kind>:<id>",
+      "reason": "answered" | "declined" | "cancelled" | "ended" }`.
+      `category`, `badge` and `liveActivity` must be absent or null, `call`
+      absent or false (else `invalid`). Instances use the ring's
+      `collapseId` (`call-<call id>`), so a ring still waiting at Apple or
+      Google is replaced by its end, and a short `ttl` (60). Default priority
+      `high`. `call_end` to a Live Activity or widgets token is `invalid`.
+    - *iOS with a VoIP token*: a VoIP push as for a ring (§6.12) –
+      `apns-push-type: voip`, topic `<bundleId>.voip`, priority 10,
+      `apns-collapse-id` from `collapseId` – with the body
+      `{ "fp": <payload>, "call": 1, "ended": 1 }`. Apple's rule holds for it
+      too: the app reports the call to CallKit (the ringing call's UUID, which
+      CallKit already knows) and reports it ended at once; a call the phone
+      already answered is left alone. A VoIP token APNs no longer knows is
+      dropped as in §6.12 and the message goes the way below.
+    - *iOS without a VoIP token*: a background push (`apns-push-type:
+      background`, priority 5, `aps: { "content-available": 1 }`) with
+      `fp`, `"call": 1` and `"ended": 1`; never an alert. The app removes the
+      ring's notification when iOS lets it run.
+    - *Android (FCM)*: a data message with `type: "call_end"` (and
+      `collapseId`), priority from the message (default high).
+    - *UnifiedPush*: the same JSON body with `type: "call_end"`, `Urgency`
+      from the priority, `Topic` from the `collapseId` as in §6.12.

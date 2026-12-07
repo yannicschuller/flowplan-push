@@ -30,11 +30,14 @@ export function typeMatchesPlatform(msg: Message, device: DeviceRecord): boolean
   if (device.platform === "ios-liveactivity") return msg.type === "liveactivity";
   if (device.platform === "ios-widgets") return msg.type === "widgets";
   if (device.platform === "android" || device.platform === "unifiedpush")
-    return msg.type === "alert" || msg.type === "background";
-  return msg.type === "alert" || msg.type === "background";
+    return msg.type === "alert" || msg.type === "background" || msg.type === "call_end";
+  return msg.type === "alert" || msg.type === "background" || msg.type === "call_end";
 }
 
-/** PROTOCOL §6.12: what a ring is called where the type travels in the clear. */
+/**
+ * PROTOCOL §6.12: what a ring is called where the type travels in the clear
+ * (§6.13: the end of a ring is `call_end`, its own message type).
+ */
 const wireType = (msg: Message) => (msg.call ? "call" : msg.type);
 
 /**
@@ -51,7 +54,8 @@ export function buildVoipRequest(
   voipToken: string,
   nowSeconds: number,
 ): BuildResult<ApnsRequest> {
-  if (device.platform !== "ios" || msg.type !== "alert" || !msg.call)
+  const ended = msg.type === "call_end";
+  if (device.platform !== "ios" || !(ended || (msg.type === "alert" && msg.call)))
     return { ok: false, status: "invalid" };
   const ttl = msg.ttl ?? DEFAULT_TTL_SECONDS;
   return {
@@ -64,7 +68,10 @@ export function buildVoipRequest(
       topic: `${device.bundleId}.voip`,
       pushType: "voip",
       priority: 10,
-      payload: { fp: canonicalPayload(msg.payload), call: 1 },
+      // §6.13: `ended: 1` – the app reports the call to CallKit as ended.
+      payload: ended
+        ? { fp: canonicalPayload(msg.payload), call: 1, ended: 1 }
+        : { fp: canonicalPayload(msg.payload), call: 1 },
     },
   };
 }
@@ -125,6 +132,27 @@ export function buildApnsRequest(
     };
   }
 
+  if (msg.type === "call_end") {
+    // §6.13 without a VoIP token: a background push the app (if iOS lets it
+    // run) uses to take the ring's notification away. Priority 5, as Apple
+    // requires for background pushes.
+    return {
+      ok: true,
+      request: {
+        ...base,
+        topic: device.bundleId,
+        pushType: "background",
+        priority: 5,
+        payload: {
+          aps: { "content-available": 1 },
+          fp: canonicalPayload(msg.payload),
+          call: 1,
+          ended: 1,
+        },
+      },
+    };
+  }
+
   if (msg.type === "widgets") {
     // WidgetKit push update (iOS 26): WidgetKit reloads the app's widget
     // timelines. Apple: push type `widgets`, topic `<bundleId>.push-type.widgets`,
@@ -178,7 +206,7 @@ export function buildFcmMessage(
   if (msg.category) data.category = msg.category;
   if (msg.collapseId) data.collapseId = msg.collapseId;
   if (msg.badge != null) data.badge = String(msg.badge);
-  const defaultPriority = msg.type === "alert" ? "high" : "normal";
+  const defaultPriority = msg.type === "alert" || msg.type === "call_end" ? "high" : "normal";
   return {
     ok: true,
     request: {
@@ -211,7 +239,8 @@ export function buildUnifiedPushRequest(
   if (msg.category) body.category = msg.category;
   if (msg.collapseId) body.collapseId = msg.collapseId;
   if (msg.badge != null) body.badge = String(msg.badge);
-  const priority = msg.priority ?? (msg.type === "alert" ? "high" : "normal");
+  const priority =
+    msg.priority ?? (msg.type === "alert" || msg.type === "call_end" ? "high" : "normal");
   return {
     ok: true,
     request: {

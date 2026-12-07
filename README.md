@@ -147,7 +147,8 @@ The App ID of the app (Flowplan: `app.flowplan.mobile`) must have the **Push Not
 capability. Flowplan's **iOS setup** workflow already registers it (see step 5).
 
 The same key also sends **VoIP pushes** (PushKit, topic `app.flowplan.mobile.voip`), which ring
-incoming calls on the iPhone through CallKit (PROTOCOL §6.12). A team-scoped token key covers
+incoming calls on the iPhone through CallKit (PROTOCOL §6.12) and stop them again once the call
+was answered elsewhere, declined or ended (`call_end`, PROTOCOL §6.13). A team-scoped token key covers
 that topic; there is nothing more to set up here. The app's entitlements need the `voip`
 background mode (flowplan-app does this).
 

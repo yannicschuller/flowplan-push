@@ -477,7 +477,8 @@ export class Relay {
     // PROTOCOL §6.12: a ring goes to the PushKit token when the app gave one;
     // if APNs no longer knows that token, it is dropped and the ring goes
     // as a time-sensitive alert – the registration itself stays.
-    if (msg.call && rec.platform === "ios" && rec.voipTokenEnc) {
+    // §6.13: the end of a ring takes the same way, so CallKit hears of it.
+    if ((msg.call || msg.type === "call_end") && rec.platform === "ios" && rec.voipTokenEnc) {
       let voipToken: string | null = null;
       try {
         voipToken = this.d.store.decryptVoipToken(rec);

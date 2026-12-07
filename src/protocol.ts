@@ -88,7 +88,8 @@ export const liveActivitySchema = z.object({
 export const messageSchema = z
   .object({
     to: z.string().regex(RELAY_TOKEN_PATTERN),
-    type: z.enum(["alert", "background", "liveactivity", "widgets"]),
+    // call_end: PROTOCOL §6.13 (v1.4) – a ring is over, phones stop ringing.
+    type: z.enum(["alert", "background", "liveactivity", "widgets", "call_end"]),
     payload: z.string().max(8192).nullish(),
     category: z.enum(["task", "comment", "default"]).nullish(),
     collapseId: z
@@ -115,6 +116,18 @@ export const messageSchema = z
         ctx.addIssue({ code: "custom", path: ["liveActivity"], message: "required" });
       if (m.payload != null)
         ctx.addIssue({ code: "custom", path: ["payload"], message: "not allowed" });
+    } else if (m.type === "call_end") {
+      // PROTOCOL §6.13: an encrypted payload naming the call, nothing the
+      // system would show (no category, badge or Live Activity); never a ring.
+      for (const field of ["liveActivity", "category", "badge"] as const) {
+        if (m[field] != null)
+          ctx.addIssue({ code: "custom", path: [field], message: "not allowed" });
+      }
+      if (m.call) ctx.addIssue({ code: "custom", path: ["call"], message: "not allowed" });
+      const decoded = m.payload == null ? null : decodeBase64Url(m.payload, MAX_PAYLOAD_BYTES);
+      if (!decoded || decoded.length < MIN_PAYLOAD_BYTES || decoded[0] !== PAYLOAD_VERSION) {
+        ctx.addIssue({ code: "custom", path: ["payload"], message: "invalid payload" });
+      }
     } else if (m.type === "widgets") {
       // PROTOCOL §6.11: a content-free reload signal; widgets fetch their data
       // from the instance themselves, so nothing else may be carried.
