@@ -40,6 +40,7 @@ function rec(
     environment,
     bundleId: BUNDLE,
     deviceTokenEnc: "",
+    voipTokenEnc: null,
     createdAt: 0,
     lastUsedAt: 0,
     expiresAt: 0,

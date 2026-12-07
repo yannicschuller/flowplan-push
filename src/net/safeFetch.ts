@@ -96,11 +96,19 @@ function checkScheme(url: URL, allowPrivate: boolean): void {
   throw new SafeFetchError("scheme_not_allowed");
 }
 
+/** A request other than the default GET (UnifiedPush delivery, safePost). */
+interface RequestInit {
+  method: "POST";
+  headers: Record<string, string>;
+  body: Buffer;
+}
+
 function requestOnce(
   url: URL,
   pinned: ResolvedAddress,
   opts: SafeFetchOptions,
   signal: AbortSignal,
+  init?: RequestInit,
 ): Promise<{ status: number; location: string | undefined; contentType: string; body: Buffer }> {
   const maxBytes = opts.maxBytes ?? 16 * 1024;
   const pinnedLookup: LookupFunction = (_hostname, options, cb) => {
@@ -120,7 +128,7 @@ function requestOnce(
         hostname: url.hostname.replace(/^\[|\]$/g, ""),
         port: url.port || (isHttps ? 443 : 80),
         path: `${url.pathname}${url.search}`,
-        method: "GET",
+        method: init?.method ?? "GET",
         agent: false,
         lookup: pinnedLookup,
         signal,
@@ -128,6 +136,7 @@ function requestOnce(
           accept: "application/json",
           "user-agent": "flowplan-push-relay/1 (+https://github.com/yannicschuller/flowplan-push)",
           "accept-encoding": "identity",
+          ...(init ? { ...init.headers, "content-length": String(init.body.length) } : {}),
         },
         ...(isHttps
           ? { minVersion: "TLSv1.2" as const, rejectUnauthorized: true, ...(opts.tls ?? {}) }
@@ -172,7 +181,7 @@ function requestOnce(
         signal.aborted ? new SafeFetchError("timeout") : new SafeFetchError("network", err.message),
       ),
     );
-    req.end();
+    req.end(init?.body);
   });
 }
 
@@ -221,6 +230,51 @@ export async function safeFetch(input: string, opts: SafeFetchOptions): Promise<
       };
     }
     throw new SafeFetchError("too_many_redirects");
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * SSRF-safe HTTP POST (UnifiedPush delivery, PROTOCOL §6.12): the same
+ * address policy, pinning, timeout and response limit as safeFetch, but no
+ * redirects at all – a push endpoint that redirects is not followed.
+ */
+export async function safePost(
+  input: string,
+  body: Buffer,
+  headers: Record<string, string>,
+  opts: SafeFetchOptions,
+): Promise<SafeFetchResponse> {
+  let url: URL;
+  try {
+    url = new URL(input);
+  } catch {
+    throw new SafeFetchError("bad_url");
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 5000);
+  const abortable = <T>(p: Promise<T>): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      const onAbort = () => reject(new SafeFetchError("timeout"));
+      if (controller.signal.aborted) return onAbort();
+      controller.signal.addEventListener("abort", onAbort, { once: true });
+      p.then(resolve, reject).finally(() =>
+        controller.signal.removeEventListener("abort", onAbort),
+      );
+    });
+  try {
+    checkScheme(url, opts.allowPrivate);
+    const pinned = await abortable(resolvePinned(url, opts));
+    const res = await abortable(
+      requestOnce(url, pinned, opts, controller.signal, { method: "POST", headers, body }),
+    );
+    return {
+      status: res.status,
+      contentType: res.contentType,
+      body: res.body,
+      address: pinned.address,
+    };
   } finally {
     clearTimeout(timer);
   }

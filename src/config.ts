@@ -75,6 +75,8 @@ export interface Config {
   fcm: FcmConfig | null;
   allowedBundleIds: string[];
   allowPrivateInstances: boolean;
+  /** PROTOCOL §6.12: deliver to UnifiedPush endpoints (UNIFIEDPUSH, default on). */
+  unifiedPush: boolean;
   trustProxyHops: number;
   metricsToken: string | null;
   logLevel: LogLevel;
@@ -454,6 +456,7 @@ export function loadConfig(env: Env = process.env): Config {
     fcm: parseFcm(env),
     allowedBundleIds,
     allowPrivateInstances: bool(env, "ALLOW_PRIVATE_INSTANCES", false),
+    unifiedPush: bool(env, "UNIFIEDPUSH", true),
     trustProxyHops,
     metricsToken,
     logLevel,

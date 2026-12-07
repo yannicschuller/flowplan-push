@@ -73,6 +73,15 @@ pinned to the checked address, so DNS rebinding between check and connect does n
 Cross-origin redirects are refused. The timeout is 5 s and responses are limited to 16 KB.
 Response bodies are parsed only as the well-known JSON and never reflected to the caller.
 
+The second kind (PROTOCOL §6.12) are POSTs to **UnifiedPush endpoints**, which a phone chooses
+at registration. They are made only when a signed send of the registration's own instance asks
+for it, so they count against that instance's message budget (600 per minute). They use the
+same address policy and pinning, HTTPS only, **no redirects at all**, an 8 s timeout and a
+4 KB answer limit; the answer is mapped to a status and never passed on. The body is always
+the relay's own JSON (`fp` ciphertext, type, category, collapse id, badge) – nothing of the
+request is forwarded verbatim. Operators who do not want any such requests set
+`UNIFIEDPUSH=false`.
+
 **An attacker flooding the relay**: request bodies are limited (512 KB for send, 8 KB for
 register), as are message counts (100), header size, and request and header timeouts.
 Per-IP limits apply (120 registrations/hour, 120 send/delete requests/minute; IPv6 counted per

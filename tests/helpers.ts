@@ -16,6 +16,7 @@ import { silentLogger } from "../src/log.ts";
 import { createRelayMetrics } from "../src/metrics.ts";
 import { ApnsClient } from "../src/push/apns.ts";
 import { FcmClient } from "../src/push/fcm.ts";
+import type { UnifiedPushClient } from "../src/push/unifiedpush.ts";
 import { Relay, type RelayLimits } from "../src/relay.ts";
 import type { RelayEventSink } from "../src/stats.ts";
 
@@ -170,6 +171,8 @@ export interface TestRelayOptions {
   trustProxyHops?: number;
   /** Receives the relay's statistics events (admin analytics). */
   events?: RelayEventSink;
+  /** PROTOCOL §6.12: the UnifiedPush client (none: UnifiedPush off). */
+  unifiedPush?: UnifiedPushClient | null;
 }
 
 export async function startRelay(opts: TestRelayOptions = {}) {
@@ -209,6 +212,7 @@ export async function startRelay(opts: TestRelayOptions = {}) {
     keys,
     apns,
     fcm,
+    unifiedPush: opts.unifiedPush ?? null,
     allowedBundleIds: opts.allowedBundleIds ?? [BUNDLE],
     allowPrivateInstances: false,
     metrics,

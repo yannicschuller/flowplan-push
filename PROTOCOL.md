@@ -226,3 +226,42 @@ Decided after the first relay implementation; all three sides implement these.
       and does not count against the instance's message budget. Instances
       debounce on their side (at most one per device per 5 minutes is
       recommended) and retry after `retryAfter` only if something changed.
+12. **Calls and UnifiedPush (v1.3, flowplan#955)**. Additive: nothing changes
+    for instances and apps that do not use them; a relay without this version
+    ignores `call` and `voipToken` (unknown fields) and answers `400` for the
+    platform `unifiedpush`.
+    - *A ring*: an incoming call (Flowplan's `call_ring` notifications) is an
+      `alert` with `"call": true`, normally `ttl: 60` and a `collapseId` per
+      call. `call` with any other type is `invalid`.
+    - *iOS, VoIP*: `POST /v1/devices` with `"platform": "ios"` may carry
+      `"voipToken"`, the app's PushKit token (hex, like the device token,
+      stored encrypted with the registration; registering again replaces it,
+      without it the registration has none). A ring to such a registration
+      goes as a VoIP push: `apns-push-type: voip`,
+      `apns-topic: <bundleId>.voip`, `apns-priority: 10`,
+      `apns-expiration: now + ttl`, `apns-collapse-id` from `collapseId`,
+      body `{ "fp": <payload>, "call": 1 }` – no `aps`, CallKit rings. The app
+      must report a call to CallKit for every VoIP push (Apple's rule), also
+      when `fp` does not decrypt. If APNs answers that the VoIP token is
+      gone or invalid, the relay drops the VoIP token (the registration
+      stays) and sends the ring as an alert. Without a VoIP token a ring is
+      an ordinary alert with `aps.interruption-level: "time-sensitive"`.
+      Other alerts never use the VoIP token.
+    - *Android (FCM)*: a ring is a data message with `type: "call"` (high
+      priority, the message's `ttl`).
+    - *UnifiedPush*: an Android app without Google services registers with
+      `"platform": "unifiedpush"` and the endpoint URL its distributor (ntfy,
+      NextPush …) handed it as `token` (https, ≤ 2048 characters, no
+      credentials or fragment; `http://localhost` only for development).
+      `environment` is ignored. Sending works as for Android: the relay
+      POSTs `{ "fp", "type": "alert" | "background" | "call", "category"?,
+      "collapseId"?, "badge"? }` (JSON, strings, < 4096 bytes) to the endpoint
+      with the headers `TTL` (the message's ttl), `Urgency` (`high` |
+      `normal`, from `priority`) and `Topic` (the `collapseId` when it is at
+      most 32 base64url characters). The request goes only to public
+      addresses (all DNS answers checked, the connection pinned to one; no
+      redirects; 8 s timeout). The distributor's answer: 2xx `ok`, 404/410
+      `gone` (the registration is deleted), 400/413 `invalid`, 429/5xx one
+      retry, then `error`. An endpoint on a private address, or not https,
+      is `invalid` (the registration stays). Operators can switch UnifiedPush
+      off (`UNIFIEDPUSH=off`): registrations are then refused with `400`.

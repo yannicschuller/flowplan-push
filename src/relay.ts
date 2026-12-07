@@ -19,9 +19,15 @@ import {
   sendBodySchema,
 } from "./protocol.ts";
 import type { ApnsClient } from "./push/apns.ts";
-import { buildApnsRequest, buildFcmMessage } from "./push/build.ts";
+import {
+  buildApnsRequest,
+  buildFcmMessage,
+  buildUnifiedPushRequest,
+  buildVoipRequest,
+} from "./push/build.ts";
 import type { FcmClient } from "./push/fcm.ts";
 import type { DeliveryResult } from "./push/types.ts";
+import type { UnifiedPushClient } from "./push/unifiedpush.ts";
 import { TokenBucketLimiter } from "./ratelimit.ts";
 import { noopEventSink, type Provider, type RelayEventSink, shortDeviceId } from "./stats.ts";
 
@@ -65,6 +71,8 @@ export interface RelayDeps {
   keys: InstanceKeyResolver;
   apns: ApnsClient | null;
   fcm: FcmClient | null;
+  /** PROTOCOL §6.12: null when the operator switched UnifiedPush off (UNIFIEDPUSH=off). */
+  unifiedPush?: UnifiedPushClient | null;
   allowedBundleIds: string[];
   allowPrivateInstances: boolean;
   metrics: RelayMetrics;
@@ -208,15 +216,18 @@ export class Relay {
       return err(403, "instance_blocked");
     }
 
-    const environment =
-      req.platform === "android" ? "production" : (req.environment ?? "production");
-    const deviceToken = req.platform === "android" ? req.token : req.token.toLowerCase();
+    if (req.platform === "unifiedpush" && !this.d.unifiedPush)
+      return err(400, "invalid_request", { fields: ["platform"] });
+    const android = req.platform === "android" || req.platform === "unifiedpush";
+    const environment = android ? "production" : (req.environment ?? "production");
+    const deviceToken = android ? req.token : req.token.toLowerCase();
     const { relayToken, expiresAt } = this.d.store.register({
       platform: req.platform,
       environment,
       bundleId: req.bundleId,
       instance,
       deviceToken,
+      voipToken: req.platform === "ios" && req.voipToken ? req.voipToken.toLowerCase() : null,
     });
     this.d.metrics.registrations({ platform: req.platform });
     this.events.registration({
@@ -449,6 +460,12 @@ export class Relay {
       return { status: "error", reason: "decrypt" };
     }
     const nowSeconds = Math.floor(this.now() / 1000);
+    if (rec.platform === "unifiedpush") {
+      if (!this.d.unifiedPush) return { status: "error", reason: "unifiedpush_off" };
+      const built = buildUnifiedPushRequest(msg, rec, deviceToken);
+      if (!built.ok) return { status: "invalid", reason: "type_mismatch" };
+      return this.d.unifiedPush.send(built.request);
+    }
     if (rec.platform === "android") {
       if (!this.d.fcm) return { status: "error", reason: "fcm_not_configured" };
       const built = buildFcmMessage(msg, rec, deviceToken);
@@ -457,6 +474,24 @@ export class Relay {
       return this.timed("fcm", () => fcm.send(built.request));
     }
     if (!this.d.apns) return { status: "error", reason: "apns_not_configured" };
+    // PROTOCOL §6.12: a ring goes to the PushKit token when the app gave one;
+    // if APNs no longer knows that token, it is dropped and the ring goes
+    // as a time-sensitive alert – the registration itself stays.
+    if (msg.call && rec.platform === "ios" && rec.voipTokenEnc) {
+      let voipToken: string | null = null;
+      try {
+        voipToken = this.d.store.decryptVoipToken(rec);
+      } catch {
+        voipToken = null;
+      }
+      const voip = voipToken ? buildVoipRequest(msg, rec, voipToken, nowSeconds) : null;
+      if (voip?.ok) {
+        const apns = this.d.apns;
+        const res = await this.timed("apns", () => apns.send(voip.request));
+        if (res.status !== "gone" && res.status !== "invalid") return res;
+      }
+      this.d.store.clearVoipToken(rec.tokenHash);
+    }
     const built = buildApnsRequest(msg, rec, deviceToken, nowSeconds);
     if (!built.ok) return { status: "invalid", reason: "type_mismatch" };
     const apns = this.d.apns;

@@ -15,6 +15,7 @@ import { createRelayMetrics, type RelayMetrics } from "./metrics.ts";
 import { type MailTransport, Notifier } from "./notify.ts";
 import { ApnsClient } from "./push/apns.ts";
 import { FcmClient } from "./push/fcm.ts";
+import { UnifiedPushClient } from "./push/unifiedpush.ts";
 import { Relay } from "./relay.ts";
 import { StatsCollector } from "./stats.ts";
 import { relayVersion } from "./version.ts";
@@ -72,6 +73,9 @@ export function createApp(config: Config, overrides: AppOverrides = {}): App {
     keys,
     apns,
     fcm,
+    unifiedPush: config.unifiedPush
+      ? new UnifiedPushClient({ allowPrivate: config.allowPrivateInstances })
+      : null,
     allowedBundleIds: config.allowedBundleIds,
     allowPrivateInstances: config.allowPrivateInstances,
     metrics,

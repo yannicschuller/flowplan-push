@@ -687,6 +687,7 @@ const PLATFORM_CLS: Record<string, string> = {
   "ios-liveactivity": "c5",
   "ios-widgets": "c4",
   android: "c3",
+  unifiedpush: "c2",
 };
 const CHANGE_CLS: Record<string, string> = {
   registered: "c3",

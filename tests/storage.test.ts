@@ -213,7 +213,9 @@ describe("schema migration v3 (ios-widgets)", () => {
       // platform CHECK without ios-widgets, only the first index).
       const raw = new DatabaseSync(path.join(dir, "relay.db"));
       raw.exec(`ALTER TABLE devices RENAME TO devices_old; ${OLD_DEVICES};
-        INSERT INTO devices SELECT * FROM devices_old; DROP TABLE devices_old;
+        INSERT INTO devices SELECT token_hash, instance, platform, environment, bundle_id,
+          device_token_enc, device_lookup, key_id, created_at, last_used_at, expires_at
+          FROM devices_old; DROP TABLE devices_old;
         CREATE INDEX devices_lookup ON devices (device_lookup, instance);
         UPDATE meta SET value = '2' WHERE key = 'schema_version';`);
       assert.throws(
@@ -234,6 +236,18 @@ describe("schema migration v3 (ios-widgets)", () => {
       assert.equal(s2.register(ios).replaced, 1);
       const w = s2.register(input("ios-widgets"));
       assert.equal(s2.findByRelayToken(w.relayToken)?.platform, "ios-widgets");
+      // v5 (PROTOCOL §6.12): UnifiedPush registrations and the VoIP column.
+      const up = s2.register({
+        ...input("ios"),
+        platform: "unifiedpush",
+        deviceToken: "https://ntfy.sh/upX",
+      });
+      assert.equal(s2.findByRelayToken(up.relayToken)?.platform, "unifiedpush");
+      const voip = apnsToken();
+      const withVoip = s2.register({ ...input("ios"), voipToken: voip });
+      const rec = s2.findByRelayToken(withVoip.relayToken);
+      assert.ok(rec);
+      assert.equal(s2.decryptVoipToken(rec), voip);
       const indexes = (
         s2.db
           .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'devices'")
@@ -243,7 +257,7 @@ describe("schema migration v3 (ios-widgets)", () => {
         assert.ok(indexes.includes(name), name);
       assert.deepEqual(
         { ...(s2.db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get() ?? {}) },
-        { value: "4" },
+        { value: "5" },
       );
       // Schema 4 adds the device aggregates and the alert state (additive tables).
       for (const t of ["device_daily", "alert_state"])
@@ -255,12 +269,12 @@ describe("schema migration v3 (ios-widgets)", () => {
         () => s2.db.prepare("UPDATE devices SET platform = 'nope'").run(),
         /CHECK constraint/,
       );
-      assert.equal(s2.deviceCount(), 3);
+      assert.equal(s2.deviceCount(), 5);
       s2.close();
 
       // Idempotent: opening again changes nothing.
       const s3 = new Store(dir, new StorageCipher(key));
-      assert.equal(s3.deviceCount(), 3);
+      assert.equal(s3.deviceCount(), 5);
       assert.ok(s3.findByRelayToken(w.relayToken));
       s3.close();
     } finally {

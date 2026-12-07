@@ -18,7 +18,7 @@ import { generateRelayToken, hashRelayToken } from "./crypto/tokens.ts";
  *     append-only admin audit log
  */
 
-export type Platform = "ios" | "ios-liveactivity" | "ios-widgets" | "android";
+export type Platform = "ios" | "ios-liveactivity" | "ios-widgets" | "android" | "unifiedpush";
 export type Environment = "production" | "sandbox";
 
 export const TOKEN_LIFETIME_SECONDS = 180 * 24 * 3600;
@@ -32,6 +32,8 @@ export interface DeviceRecord {
   environment: Environment;
   bundleId: string;
   deviceTokenEnc: string;
+  /** PROTOCOL §6.12: the PushKit token of the same iPhone (encrypted), for calls. */
+  voipTokenEnc: string | null;
   createdAt: number;
   lastUsedAt: number;
   expiresAt: number;
@@ -43,6 +45,7 @@ export interface RegisterInput {
   bundleId: string;
   instance: string;
   deviceToken: string;
+  voipToken?: string | null;
 }
 
 interface DeviceRow {
@@ -52,13 +55,20 @@ interface DeviceRow {
   environment: string;
   bundle_id: string;
   device_token_enc: string;
+  voip_token_enc: string | null;
   created_at: number;
   last_used_at: number;
   expires_at: number;
 }
 
-export const PLATFORMS: readonly Platform[] = ["ios", "ios-liveactivity", "ios-widgets", "android"];
-export const SCHEMA_VERSION = 4;
+export const PLATFORMS: readonly Platform[] = [
+  "ios",
+  "ios-liveactivity",
+  "ios-widgets",
+  "android",
+  "unifiedpush",
+];
+export const SCHEMA_VERSION = 5;
 
 /** The devices table; also used to rebuild it when the platform CHECK constraint grows. */
 function devicesTableSql(name: string): string {
@@ -70,6 +80,7 @@ function devicesTableSql(name: string): string {
   environment       TEXT NOT NULL CHECK (environment IN ('production','sandbox')),
   bundle_id         TEXT NOT NULL,
   device_token_enc  TEXT NOT NULL,
+  voip_token_enc    TEXT,
   device_lookup     TEXT NOT NULL,
   key_id            TEXT NOT NULL,
   created_at        INTEGER NOT NULL,
@@ -217,6 +228,10 @@ export function utcDay(unixSeconds: number): string {
 function aadFor(tokenHash: string): string {
   return `flowplan-push/device-token/v1|${tokenHash}`;
 }
+/** The VoIP token is bound to its registration like the device token, under its own label. */
+function voipAadFor(tokenHash: string): string {
+  return `flowplan-push/voip-token/v1|${tokenHash}`;
+}
 
 function lookupInput(platform: Platform, deviceToken: string): string {
   return `${platform}|${deviceToken}`;
@@ -270,6 +285,14 @@ export class Store {
     if (!cols.has("created_by"))
       this.db.exec("ALTER TABLE blocked_instances ADD COLUMN created_by TEXT");
     this.migrateDevicePlatforms();
+    // v5: the PushKit token of an iOS registration (PROTOCOL §6.12).
+    const deviceCols = new Set(
+      (this.db.prepare("PRAGMA table_info(devices)").all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    if (!deviceCols.has("voip_token_enc"))
+      this.db.exec("ALTER TABLE devices ADD COLUMN voip_token_enc TEXT");
     this.db
       .prepare("UPDATE meta SET value = ? WHERE key = 'schema_version'")
       .run(String(SCHEMA_VERSION));
@@ -285,16 +308,26 @@ export class Store {
       .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'devices'")
       .get() as { sql: string } | undefined;
     if (!row || PLATFORMS.every((p) => row.sql.includes(`'${p}'`))) return;
+    // v5 also rebuilds (the CHECK gained 'unifiedpush'); a table that already
+    // has the VoIP column keeps its values.
+    const cols = [
+      "token_hash",
+      "instance",
+      "platform",
+      "environment",
+      "bundle_id",
+      "device_token_enc",
+      "device_lookup",
+      "key_id",
+      "created_at",
+      "last_used_at",
+      "expires_at",
+      ...(row.sql.includes("voip_token_enc") ? ["voip_token_enc"] : []),
+    ].join(", ");
     this.tx(() => {
       this.db.exec("DROP TABLE IF EXISTS devices_migrate");
       this.db.exec(devicesTableSql("devices_migrate"));
-      this.db.exec(
-        `INSERT INTO devices_migrate (token_hash, instance, platform, environment, bundle_id,
-           device_token_enc, device_lookup, key_id, created_at, last_used_at, expires_at)
-         SELECT token_hash, instance, platform, environment, bundle_id,
-           device_token_enc, device_lookup, key_id, created_at, last_used_at, expires_at
-         FROM devices`,
-      );
+      this.db.exec(`INSERT INTO devices_migrate (${cols}) SELECT ${cols} FROM devices`);
       this.db.exec("DROP TABLE devices");
       this.db.exec("ALTER TABLE devices_migrate RENAME TO devices");
       this.db.exec(DEVICES_INDEXES);
@@ -329,6 +362,9 @@ export class Store {
     const tokenHash = hashRelayToken(relayToken);
     const lookups = this.cipher.lookupHashesAllKeys(lookupInput(input.platform, input.deviceToken));
     const enc = this.cipher.encrypt(input.deviceToken, aadFor(tokenHash));
+    const voipEnc = input.voipToken
+      ? this.cipher.encrypt(input.voipToken, voipAadFor(tokenHash))
+      : null;
     const expiresAt = now + TOKEN_LIFETIME_SECONDS;
     const replaced = this.tx(() => {
       const placeholders = lookups.map(() => "?").join(",");
@@ -338,8 +374,8 @@ export class Store {
       this.db
         .prepare(
           `INSERT INTO devices (token_hash, instance, platform, environment, bundle_id, device_token_enc,
-             device_lookup, key_id, created_at, last_used_at, expires_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             voip_token_enc, device_lookup, key_id, created_at, last_used_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           tokenHash,
@@ -348,6 +384,7 @@ export class Store {
           input.environment,
           input.bundleId,
           enc,
+          voipEnc,
           lookups[0] as string,
           this.cipher.currentKeyId,
           now,
@@ -376,6 +413,7 @@ export class Store {
       environment: row.environment as Environment,
       bundleId: row.bundle_id,
       deviceTokenEnc: row.device_token_enc,
+      voipTokenEnc: row.voip_token_enc ?? null,
       createdAt: row.created_at,
       lastUsedAt: row.last_used_at,
       expiresAt: row.expires_at,
@@ -384,6 +422,18 @@ export class Store {
 
   decryptDeviceToken(rec: DeviceRecord): string {
     return this.cipher.decrypt(rec.deviceTokenEnc, aadFor(rec.tokenHash));
+  }
+
+  /** The registration's PushKit token, or null when it has none. */
+  decryptVoipToken(rec: DeviceRecord): string | null {
+    return rec.voipTokenEnc
+      ? this.cipher.decrypt(rec.voipTokenEnc, voipAadFor(rec.tokenHash))
+      : null;
+  }
+
+  /** APNs no longer knows the VoIP token: calls fall back to time-sensitive alerts. */
+  clearVoipToken(tokenHash: string): void {
+    this.db.prepare("UPDATE devices SET voip_token_enc = NULL WHERE token_hash = ?").run(tokenHash);
   }
 
   deleteByRelayToken(relayToken: string): boolean {
@@ -802,23 +852,30 @@ export class Store {
    */
   reencryptAll(): { reencrypted: number; failed: number } {
     const rows = this.db
-      .prepare("SELECT token_hash, platform, device_token_enc FROM devices WHERE key_id != ?")
+      .prepare(
+        "SELECT token_hash, platform, device_token_enc, voip_token_enc FROM devices WHERE key_id != ?",
+      )
       .all(this.cipher.currentKeyId) as Array<{
       token_hash: string;
       platform: string;
       device_token_enc: string;
+      voip_token_enc: string | null;
     }>;
     let reencrypted = 0;
     let failed = 0;
     const update = this.db.prepare(
-      "UPDATE devices SET device_token_enc = ?, device_lookup = ?, key_id = ? WHERE token_hash = ?",
+      "UPDATE devices SET device_token_enc = ?, voip_token_enc = ?, device_lookup = ?, key_id = ? WHERE token_hash = ?",
     );
     this.tx(() => {
       for (const r of rows) {
         try {
           const plain = this.cipher.decrypt(r.device_token_enc, aadFor(r.token_hash));
+          const voip = r.voip_token_enc
+            ? this.cipher.decrypt(r.voip_token_enc, voipAadFor(r.token_hash))
+            : null;
           update.run(
             this.cipher.encrypt(plain, aadFor(r.token_hash)),
+            voip ? this.cipher.encrypt(voip, voipAadFor(r.token_hash)) : null,
             this.cipher.lookupHash(lookupInput(r.platform as Platform, plain)),
             this.cipher.currentKeyId,
             r.token_hash,

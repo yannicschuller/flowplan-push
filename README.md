@@ -146,6 +146,11 @@ authentication only.
 The App ID of the app (Flowplan: `app.flowplan.mobile`) must have the **Push Notifications**
 capability. Flowplan's **iOS setup** workflow already registers it (see step 5).
 
+The same key also sends **VoIP pushes** (PushKit, topic `app.flowplan.mobile.voip`), which ring
+incoming calls on the iPhone through CallKit (PROTOCOL §6.12). A team-scoped token key covers
+that topic; there is nothing more to set up here. The app's entitlements need the `voip`
+background mode (flowplan-app does this).
+
 ### 2. Firebase: Android app and service account
 
 1. Open the [Firebase console](https://console.firebase.google.com/) → **Add project**, for
@@ -715,7 +720,9 @@ the audit log.
 **Upgrading.** Push to `main` → CI tests and publishes the image → redeploy (pull the new image
 and restart the container). The database schema migrates itself on start (schema 3 rebuilds the `devices` table once to
 allow the `ios-widgets` platform; registrations are kept, and older images still run on the
-migrated database; schema 4 only adds the tables `device_daily` and `alert_state`). Pin a commit tag (`:sha-abc1234`) if you want
+migrated database; schema 4 only adds the tables `device_daily` and `alert_state`; schema 5
+rebuilds `devices` once more to allow the `unifiedpush` platform and adds the column
+`voip_token_enc`, again keeping every registration). Pin a commit tag (`:sha-abc1234`) if you want
 controlled rollouts. Roll back by deploying the previous tag.
 
 **Scaling.** One container is plenty for this workload. Rate limits and the replay cache live in
@@ -755,7 +762,8 @@ origins. **Never enable this on a public relay.**
 | `FCM_SERVICE_ACCOUNT` / `FCM_SERVICE_ACCOUNT_FILE` | for Android | – | Service-account JSON (or base64 of it) or a path to it |
 | `FCM_PROJECT_ID` | no | from the JSON | Firebase project ID override |
 | `ALLOWED_BUNDLE_IDS` | no | `app.flowplan.mobile` | Comma-separated bundle IDs / Android package names apps may register with |
-| `ALLOW_PRIVATE_INSTANCES` | no | `false` | Development only: allow private/loopback instance addresses and `http://localhost` |
+| `ALLOW_PRIVATE_INSTANCES` | no | `false` | Development only: allow private/loopback instance addresses and `http://localhost` (also for UnifiedPush endpoints) |
+| `UNIFIEDPUSH` | no | `true` | Deliver to UnifiedPush endpoints (Android without Google services, PROTOCOL §6.12). `false` refuses such registrations |
 | `TRUST_PROXY` | no | `false` | Number of reverse-proxy hops whose `X-Forwarded-For` is trusted for the client IP (`true` = 1). One Caddy/Traefik/nginx/ingress = `1`, plus one per CDN or load balancer in front |
 | `METRICS_TOKEN` | no | – | Enables `/metrics` with this bearer token (≥ 32 characters) |
 | `LOG_LEVEL` | no | `info` | `debug`, `info`, `warn`, `error`, `silent` |
@@ -826,6 +834,12 @@ Notes for implementers:
   `widgets`, topic `<bundleId>.push-type.widgets`, priority 5, body
   `{"aps":{"content-changed":true}}`, and allows at most `WIDGET_PUSHES_PER_HOUR` (20) per
   relay token and hour. Older relays answer `invalid` for this platform and type.
+- Calls and UnifiedPush (§6.12): an `alert` with `"call": true` is a ring. iOS registrations
+  may carry the PushKit `voipToken`; rings then go as VoIP pushes (topic `<bundleId>.voip`),
+  otherwise as time-sensitive alerts. FCM data messages of a ring say `type: "call"`. Android
+  phones without Google services register with `"platform": "unifiedpush"` and their
+  distributor's endpoint URL as `token`; the relay POSTs the same fields as the FCM data
+  message to it, as JSON, only to public addresses, with `TTL`, `Urgency` and `Topic` headers.
 - Requests to the relay must use `Content-Type: application/json` and no content encoding.
 
 ## Development

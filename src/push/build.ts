@@ -3,6 +3,7 @@ import type { DeviceRecord } from "../db.ts";
 import { MAX_PAYLOAD_BYTES, type Message } from "../protocol.ts";
 import type { ApnsRequest } from "./apns.ts";
 import type { FcmMessage } from "./fcm.ts";
+import type { UnifiedPushRequest } from "./unifiedpush.ts";
 
 /**
  * Translates a protocol message into what reaches Apple / Google
@@ -28,8 +29,44 @@ export type BuildResult<T> = { ok: true; request: T } | { ok: false; status: "in
 export function typeMatchesPlatform(msg: Message, device: DeviceRecord): boolean {
   if (device.platform === "ios-liveactivity") return msg.type === "liveactivity";
   if (device.platform === "ios-widgets") return msg.type === "widgets";
-  if (device.platform === "android") return msg.type === "alert" || msg.type === "background";
+  if (device.platform === "android" || device.platform === "unifiedpush")
+    return msg.type === "alert" || msg.type === "background";
   return msg.type === "alert" || msg.type === "background";
+}
+
+/** PROTOCOL §6.12: what a ring is called where the type travels in the clear. */
+const wireType = (msg: Message) => (msg.call ? "call" : msg.type);
+
+/**
+ * PROTOCOL §6.12: a ring to an iPhone that registered a PushKit token goes as
+ * a VoIP push (topic `<bundleId>.voip`), so the app can show CallKit's
+ * incoming call screen; Apple requires the app to report a call for every
+ * VoIP push, which the app does after decrypting `fp`. No alert, badge or
+ * sound – CallKit rings. The expiration is the message's ttl (a ring is
+ * worth nothing a minute later).
+ */
+export function buildVoipRequest(
+  msg: Message,
+  device: DeviceRecord,
+  voipToken: string,
+  nowSeconds: number,
+): BuildResult<ApnsRequest> {
+  if (device.platform !== "ios" || msg.type !== "alert" || !msg.call)
+    return { ok: false, status: "invalid" };
+  const ttl = msg.ttl ?? DEFAULT_TTL_SECONDS;
+  return {
+    ok: true,
+    request: {
+      deviceToken: voipToken,
+      environment: device.environment,
+      expiration: ttl === 0 ? 0 : nowSeconds + ttl,
+      collapseId: msg.collapseId ?? null,
+      topic: `${device.bundleId}.voip`,
+      pushType: "voip",
+      priority: 10,
+      payload: { fp: canonicalPayload(msg.payload), call: 1 },
+    },
+  };
 }
 
 export function buildApnsRequest(
@@ -60,6 +97,9 @@ export function buildApnsRequest(
     if (msg.category) aps.category = msg.category;
     if (msg.collapseId) aps["thread-id"] = msg.collapseId;
     if (msg.badge != null) aps.badge = msg.badge;
+    // A ring without a VoIP token (an older app, or APNs dropped it): an
+    // alert that breaks through a Focus that allows time-sensitive ones.
+    if (msg.call) aps["interruption-level"] = "time-sensitive";
     return {
       ok: true,
       request: {
@@ -133,7 +173,8 @@ export function buildFcmMessage(
   if (!typeMatchesPlatform(msg, device) || msg.type === "liveactivity" || msg.type === "widgets")
     return { ok: false, status: "invalid" };
   // FCM data values must be strings.
-  const data: Record<string, string> = { fp: canonicalPayload(msg.payload), type: msg.type };
+  // A ring (§6.12) says "call", so the app shows the incoming call screen.
+  const data: Record<string, string> = { fp: canonicalPayload(msg.payload), type: wireType(msg) };
   if (msg.category) data.category = msg.category;
   if (msg.collapseId) data.collapseId = msg.collapseId;
   if (msg.badge != null) data.badge = String(msg.badge);
@@ -146,6 +187,39 @@ export function buildFcmMessage(
       priority: msg.priority ?? defaultPriority,
       collapseKey: msg.collapseId ?? null,
       ttlSeconds: msg.ttl ?? DEFAULT_TTL_SECONDS,
+    },
+  };
+}
+
+/** RFC 8030 Topic: at most 32 characters of the URL-safe base64 alphabet. */
+const TOPIC = /^[A-Za-z0-9_-]{1,32}$/;
+
+/**
+ * PROTOCOL §6.12: a message to a UnifiedPush endpoint. The body is the same
+ * JSON the FCM data message carries (`fp` stays end-to-end encrypted to the
+ * app); TTL, Urgency and Topic (collapse) as RFC 8030 headers, which
+ * distributors such as ntfy honour or ignore.
+ */
+export function buildUnifiedPushRequest(
+  msg: Message,
+  device: DeviceRecord,
+  endpoint: string,
+): BuildResult<UnifiedPushRequest> {
+  if (device.platform !== "unifiedpush" || !typeMatchesPlatform(msg, device))
+    return { ok: false, status: "invalid" };
+  const body: Record<string, string> = { fp: canonicalPayload(msg.payload), type: wireType(msg) };
+  if (msg.category) body.category = msg.category;
+  if (msg.collapseId) body.collapseId = msg.collapseId;
+  if (msg.badge != null) body.badge = String(msg.badge);
+  const priority = msg.priority ?? (msg.type === "alert" ? "high" : "normal");
+  return {
+    ok: true,
+    request: {
+      endpoint,
+      body: Buffer.from(JSON.stringify(body), "utf8"),
+      ttlSeconds: msg.ttl ?? DEFAULT_TTL_SECONDS,
+      urgency: priority === "high" ? "high" : "normal",
+      topic: msg.collapseId && TOPIC.test(msg.collapseId) ? msg.collapseId : null,
     },
   };
 }

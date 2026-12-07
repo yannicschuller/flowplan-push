@@ -98,6 +98,7 @@ export const PLATFORM_LABEL: Record<string, string> = {
   "ios-liveactivity": "iOS Live Activities",
   "ios-widgets": "iOS widgets",
   android: "Android",
+  unifiedpush: "Android (UnifiedPush)",
 };
 
 /** Percentile (0–1) of a fixed-bucket latency histogram, linearly interpolated; null if empty. */

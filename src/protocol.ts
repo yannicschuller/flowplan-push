@@ -19,22 +19,53 @@ export const PAYLOAD_VERSION = 0x01;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 const APNS_TOKEN = /^[0-9a-fA-F]{64,200}$/;
 const FCM_TOKEN = /^[A-Za-z0-9_:.-]{32,4096}$/;
+/** PROTOCOL §6.12: a UnifiedPush endpoint is the "device token" – an https URL. */
+export const MAX_UNIFIEDPUSH_ENDPOINT = 2048;
+
+/**
+ * A UnifiedPush endpoint as the distributor hands it to the app: https (http
+ * only for localhost when private addresses are allowed – checked again when
+ * sending), no credentials, no fragment, printable ASCII only. Whether the
+ * host is a public address is decided at delivery time (safePost), so a
+ * DNS answer cannot be pinned at registration and swapped later.
+ */
+export function isUnifiedPushEndpoint(value: string): boolean {
+  if (value.length > MAX_UNIFIEDPUSH_ENDPOINT || !/^[\x21-\x7e]+$/.test(value)) return false;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  if (url.username || url.password || url.hash) return false;
+  return (
+    url.protocol === "https:" ||
+    (url.protocol === "http:" && /^(localhost|127\.0\.0\.1|\[::1\])$/.test(url.hostname))
+  );
+}
 
 export const registerSchema = z
   .object({
-    platform: z.enum(["ios", "android", "ios-liveactivity", "ios-widgets"]),
+    platform: z.enum(["ios", "android", "ios-liveactivity", "ios-widgets", "unifiedpush"]),
     token: z.string().min(1).max(4096),
+    // PROTOCOL §6.12: the PushKit (VoIP) token of the same iPhone, for calls.
+    voipToken: z.string().min(1).max(200).nullish(),
     environment: z.enum(["production", "sandbox"]).nullish(),
     bundleId: z.string().min(1).max(155),
     instance: z.string().min(1).max(255),
   })
   .superRefine((v, ctx) => {
+    const apns = (t: string) => APNS_TOKEN.test(t) && t.length % 2 === 0;
     const ok =
       v.platform === "android"
         ? FCM_TOKEN.test(v.token)
-        : APNS_TOKEN.test(v.token) && v.token.length % 2 === 0;
+        : v.platform === "unifiedpush"
+          ? isUnifiedPushEndpoint(v.token)
+          : apns(v.token);
     if (!ok)
       ctx.addIssue({ code: "custom", path: ["token"], message: "invalid device token format" });
+    if (v.voipToken != null && (v.platform !== "ios" || !apns(v.voipToken)))
+      ctx.addIssue({ code: "custom", path: ["voipToken"], message: "invalid voip token" });
   });
 
 export type RegisterRequest = z.infer<typeof registerSchema>;
@@ -73,8 +104,12 @@ export const messageSchema = z
     priority: z.enum(["high", "normal"]).nullish(),
     ttl: z.number().int().min(0).max(MAX_TTL_SECONDS).nullish(),
     liveActivity: liveActivitySchema.nullish(),
+    // PROTOCOL §6.12: an incoming call's ring (type alert only).
+    call: z.boolean().nullish(),
   })
   .superRefine((m, ctx) => {
+    if (m.call && m.type !== "alert")
+      ctx.addIssue({ code: "custom", path: ["call"], message: "only with type alert" });
     if (m.type === "liveactivity") {
       if (!m.liveActivity)
         ctx.addIssue({ code: "custom", path: ["liveActivity"], message: "required" });
