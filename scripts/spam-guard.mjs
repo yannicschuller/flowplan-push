@@ -23,7 +23,12 @@ export const CHECKED_ASSOCIATIONS = new Set(["NONE", "FIRST_TIMER", "FIRST_TIME_
 // Flowplan's own installer (curl -fsSL https://flowplan.org/install.sh | sh)
 // to a shell, never count.
 const ALLOWED_HOSTS = [/^(?:[a-z0-9-]+\.)*flowplan\.org$/];
-const ALLOWED_URL_PREFIXES = ["github.com/yannicschuller/", "ghcr.io/yannicschuller/", "raw.githubusercontent.com/yannicschuller/", "objects.githubusercontent.com/"];
+const ALLOWED_URL_PREFIXES = [
+  "github.com/yannicschuller/",
+  "ghcr.io/yannicschuller/",
+  "raw.githubusercontent.com/yannicschuller/",
+  "objects.githubusercontent.com/",
+];
 
 /** Who is never checked. */
 export function trusted({ login = "", type = "", association = "" } = {}) {
@@ -37,20 +42,25 @@ export function trusted({ login = "", type = "", association = "" } = {}) {
 
 /** PowerShell's -f operator on literal strings: "s{0}slab.{1}bs" -f "y","s". */
 function undoFormat(text) {
-  const re = /(["'])((?:(?!\1)[^\n])*?\{\d+\}(?:(?!\1)[^\n])*?)\1\s*\)?\s*-f\s*((?:["'][^"'\n]*["']\s*,\s*)*["'][^"'\n]*["'])/gi;
+  const re =
+    /(["'])((?:(?!\1)[^\n])*?\{\d+\}(?:(?!\1)[^\n])*?)\1\s*\)?\s*-f\s*((?:["'][^"'\n]*["']\s*,\s*)*["'][^"'\n]*["'])/gi;
   return text.replace(re, (_all, quote, template, args) => {
     const values = [...args.matchAll(/["']([^"'\n]*)["']/g)].map((m) => m[1]);
-    return quote + template.replace(/\{(\d+)\}/g, (m, i) => (values[Number(i)] ?? m)) + quote;
+    return quote + template.replace(/\{(\d+)\}/g, (m, i) => values[Number(i)] ?? m) + quote;
   });
 }
 
 /** ('i','e','x' -join '') and -join('i','e','x'). */
 function undoJoin(text) {
   return text
-    .replace(/\(\s*((?:["'][^"'\n]*["']\s*,\s*)+["'][^"'\n]*["'])\s*\)?\s*-join\s*(["'])\2\s*\)?/gi, (_all, list) =>
-      `"${[...list.matchAll(/["']([^"'\n]*)["']/g)].map((m) => m[1]).join("")}"`)
-    .replace(/-join\s*\(\s*((?:["'][^"'\n]*["']\s*,\s*)+["'][^"'\n]*["'])\s*\)/gi, (_all, list) =>
-      `"${[...list.matchAll(/["']([^"'\n]*)["']/g)].map((m) => m[1]).join("")}"`);
+    .replace(
+      /\(\s*((?:["'][^"'\n]*["']\s*,\s*)+["'][^"'\n]*["'])\s*\)?\s*-join\s*(["'])\2\s*\)?/gi,
+      (_all, list) => `"${[...list.matchAll(/["']([^"'\n]*)["']/g)].map((m) => m[1]).join("")}"`,
+    )
+    .replace(
+      /-join\s*\(\s*((?:["'][^"'\n]*["']\s*,\s*)+["'][^"'\n]*["'])\s*\)/gi,
+      (_all, list) => `"${[...list.matchAll(/["']([^"'\n]*)["']/g)].map((m) => m[1]).join("")}"`,
+    );
 }
 
 /**
@@ -61,7 +71,9 @@ function undoJoin(text) {
 export function normalize(input) {
   let text = String(input ?? "").normalize("NFKC");
   text = text.replace(/[\u200b-\u200f\u2060\ufeff\u00ad]/g, ""); // zero-width
-  text = text.replace(/[\u2018\u2019\u201a\u201b]/g, "'").replace(/[\u201c\u201d\u201e\u201f]/g, '"');
+  text = text
+    .replace(/[\u2018\u2019\u201a\u201b]/g, "'")
+    .replace(/[\u201c\u201d\u201e\u201f]/g, '"');
   text = text.replace(/<!--[\s\S]*?-->/g, " ").replace(/<\/?[a-z][^>]*>/gi, " ");
   text = text.replace(/`/g, ""); // code spans, fences, PowerShell escapes
   text = text.replace(/\^(?=\S)/g, ""); // cmd caret escapes: p^o^w^e^r^s^h^e^l^l
@@ -80,7 +92,37 @@ export function normalize(input) {
 // ---------------------------------------------------------------- hosts
 
 const HOST_RE = /(?:https?:\/\/|\b)((?:[a-z0-9-]+\.)+[a-z][a-z0-9-]{1,23})(\/[^\s"'()<>|;]*)?/g;
-const NOT_A_TLD = new Set(["exe", "msi", "scr", "bat", "cmd", "ps1", "vbs", "hta", "zip", "sh", "py", "js", "json", "md", "txt", "dll", "log", "yml", "yaml", "ts", "tsx", "mjs", "png", "jpg", "html", "net", "webclient", "downloadstring", "downloadfile"]);
+const NOT_A_TLD = new Set([
+  "exe",
+  "msi",
+  "scr",
+  "bat",
+  "cmd",
+  "ps1",
+  "vbs",
+  "hta",
+  "zip",
+  "sh",
+  "py",
+  "js",
+  "json",
+  "md",
+  "txt",
+  "dll",
+  "log",
+  "yml",
+  "yaml",
+  "ts",
+  "tsx",
+  "mjs",
+  "png",
+  "jpg",
+  "html",
+  "net",
+  "webclient",
+  "downloadstring",
+  "downloadfile",
+]);
 
 /** Host-like tokens ("example.com/x", "https://a.b/c") in normalised text. */
 export function hosts(text) {
@@ -106,24 +148,31 @@ const foreignHosts = (segment) => hosts(segment).filter((h) => !allowedHost(h));
 // ---------------------------------------------------------------- rules
 
 const EXEC_PS = /(?:\biex\b|\binvoke-expression\b|\[scriptblock\]::create)/;
-const DOWNLOAD_PS = /(?:\birm\b|\biwr\b|\binvoke-restmethod\b|\binvoke-webrequest\b|\bdownloadstring\b|\bdownloaddata\b|\bnet\.webclient\b|\bstart-bitstransfer\b|\bcurl\.exe\b)/;
-const ENCODED_PS = /\b(?:powershell|pwsh)(?:\.exe)?\b[^|;&]{0,200}?\s[-/](?:e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\s+["']?[a-z0-9+/]{40,}={0,2}/;
+const DOWNLOAD_PS =
+  /(?:\birm\b|\biwr\b|\binvoke-restmethod\b|\binvoke-webrequest\b|\bdownloadstring\b|\bdownloaddata\b|\bnet\.webclient\b|\bstart-bitstransfer\b|\bcurl\.exe\b)/;
+const ENCODED_PS =
+  /\b(?:powershell|pwsh)(?:\.exe)?\b[^|;&]{0,200}?\s[-/](?:e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\s+["']?[a-z0-9+/]{40,}={0,2}/;
 const MSHTA = /\bmshta(?:\.exe)?\s+["']?(?:https?:|vbscript:|javascript:|\\\\)/;
-const PIPE_SHELL = /\b(?:curl|wget)\b[^|;&]{0,300}?\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:ba|z|da|k|fi)?sh\b|\b(?:curl|wget)\b[^|;&]{0,300}?\|\s*(?:sudo\s+)?(?:python[0-9.]*|perl|ruby|node)\b/g;
+const PIPE_SHELL =
+  /\b(?:curl|wget)\b[^|;&]{0,300}?\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:ba|z|da|k|fi)?sh\b|\b(?:curl|wget)\b[^|;&]{0,300}?\|\s*(?:sudo\s+)?(?:python[0-9.]*|perl|ruby|node)\b/g;
 const SHELL_C = /\b(?:ba|z|da)?sh\s+-c\s+["']?\$\(\s*(?:curl|wget)\b[^)]{0,300}\)/g;
 const SOURCE_PROC = /\b(?:ba|z)?sh\s+<\(\s*(?:curl|wget)\b[^)]{0,300}\)/g;
 const CERTUTIL = /\bcertutil(?:\.exe)?\b[^|;&]{0,120}?[-/]urlcache\b/;
 const RUNDLL = /\brundll32(?:\.exe)?\b[^|;&]{0,200}?(?:https?:|\\\\[a-z0-9.-]+\\)/;
 const REGSVR = /\bregsvr32(?:\.exe)?\b[^|;&]{0,200}?\/i:\s*["']?https?:/;
-const RUN_DIALOG = /\b(?:win(?:dows)?(?:\s*key)?\s*\+\s*[rx]|win-[rx]|run dialog|ausführen-dialog|terminal \(admin\)|powershell \(admin\))/;
+const RUN_DIALOG =
+  /\b(?:win(?:dows)?(?:\s*key)?\s*\+\s*[rx]|win-[rx]|run dialog|ausführen-dialog|terminal \(admin\)|powershell \(admin\))/;
 const PASTE = /\b(?:paste|ctrl\s*\+\s*v|einfügen|eingeben|type in|copy and paste)\b/;
-const SHELL_WORD = /\b(?:powershell|pwsh|cmd(?:\.exe)?|terminal|mshta|command prompt|eingabeaufforderung)\b/;
+const SHELL_WORD =
+  /\b(?:powershell|pwsh|cmd(?:\.exe)?|terminal|mshta|command prompt|eingabeaufforderung)\b/;
 const RISKY_FILE = /\.(?:exe|msi|scr|bat|cmd|ps1|vbs|hta|zip)(?=$|[?#\s"')<>\],;!])/;
 const RUN_WORD = /\b(?:run|open|execute|launch|start|double[- ]click|ausführen|öffnen|starten)\b/;
 
 /** Applies `re` (global) and keeps the matches that reach a foreign host. */
 function foreignMatches(re, text) {
-  return [...text.matchAll(re)].filter((m) => foreignHosts(m[0]).length > 0 || (hosts(m[0]).length === 0 && /\$\w|\$\{/.test(m[0])));
+  return [...text.matchAll(re)].filter(
+    (m) => foreignHosts(m[0]).length > 0 || (hosts(m[0]).length === 0 && /\$\w|\$\{/.test(m[0])),
+  );
 }
 
 /**
@@ -138,12 +187,18 @@ export function checkText(input) {
     // Flowplan's own scripts would be fine; any other host (or one hidden in
     // a variable) is not.
     const foreign = foreignHosts(text);
-    if (foreign.length > 0 || hosts(text).length === 0) remoteExec.push("PowerShell download-and-execute (iex/Invoke-Expression + irm/iwr/DownloadString/WebClient)");
+    if (foreign.length > 0 || hosts(text).length === 0)
+      remoteExec.push(
+        "PowerShell download-and-execute (iex/Invoke-Expression + irm/iwr/DownloadString/WebClient)",
+      );
   }
-  if (ENCODED_PS.test(text)) remoteExec.push("PowerShell with an encoded command (-EncodedCommand + base64)");
+  if (ENCODED_PS.test(text))
+    remoteExec.push("PowerShell with an encoded command (-EncodedCommand + base64)");
   if (MSHTA.test(text)) remoteExec.push("mshta with a remote script");
-  if (foreignMatches(PIPE_SHELL, text).length) remoteExec.push("download piped into a shell or interpreter (curl/wget … | sh)");
-  if (foreignMatches(SHELL_C, text).length || foreignMatches(SOURCE_PROC, text).length) remoteExec.push('shell running a download (bash -c "$(curl …)")');
+  if (foreignMatches(PIPE_SHELL, text).length)
+    remoteExec.push("download piped into a shell or interpreter (curl/wget … | sh)");
+  if (foreignMatches(SHELL_C, text).length || foreignMatches(SOURCE_PROC, text).length)
+    remoteExec.push('shell running a download (bash -c "$(curl …)")');
   if (CERTUTIL.test(text)) remoteExec.push("certutil -urlcache download");
   if (RUNDLL.test(text)) remoteExec.push("rundll32 with a remote file");
   if (REGSVR.test(text)) remoteExec.push("regsvr32 /i: with a remote script");
@@ -153,12 +208,17 @@ export function checkText(input) {
   if (runDialog && remoteExec.length) {
     reasons.push("instructions to paste it into Win+R / Win+X / a terminal");
   } else if (runDialog && SHELL_WORD.test(text) && foreignHosts(text).length > 0) {
-    reasons.push("instructions to paste a command reaching a foreign host into Win+R / Win+X / a terminal");
+    reasons.push(
+      "instructions to paste a command reaching a foreign host into Win+R / Win+X / a terminal",
+    );
   }
 
   if (RUN_WORD.test(text)) {
     const files = hosts(text).filter((h) => !allowedHost(h) && RISKY_FILE.test(h.path));
-    if (files.length) reasons.push(`executable download from a foreign host plus "run/open" (${[...new Set(files.map((f) => f.host))].join(", ")})`);
+    if (files.length)
+      reasons.push(
+        `executable download from a foreign host plus "run/open" (${[...new Set(files.map((f) => f.host))].join(", ")})`,
+      );
   }
   return { spam: reasons.length > 0, reasons };
 }
@@ -178,10 +238,19 @@ export function decide({ text, login, type, association }) {
 export function target(eventName, event) {
   const repo = event.repository?.full_name;
   const sender = event.sender?.login;
-  if (eventName === "issue_comment" || eventName === "pull_request_review_comment" || eventName === "discussion_comment") {
+  if (
+    eventName === "issue_comment" ||
+    eventName === "pull_request_review_comment" ||
+    eventName === "discussion_comment"
+  ) {
     const c = event.comment;
     if (!c) return null;
-    const kind = eventName === "issue_comment" ? "issue-comment" : eventName === "pull_request_review_comment" ? "review-comment" : "discussion-comment";
+    const kind =
+      eventName === "issue_comment"
+        ? "issue-comment"
+        : eventName === "pull_request_review_comment"
+          ? "review-comment"
+          : "discussion-comment";
     return {
       kind,
       repo,
@@ -258,7 +327,8 @@ async function github(method, path, body) {
     },
     body: body ? JSON.stringify(body) : undefined,
   });
-  if (!response.ok) throw new Error(`${method} ${path.replace(/\?.*$/, "")}: HTTP ${response.status}`);
+  if (!response.ok)
+    throw new Error(`${method} ${path.replace(/\?.*$/, "")}: HTTP ${response.status}`);
   return response.status === 204 ? null : response.json().catch(() => null);
 }
 
@@ -276,7 +346,8 @@ async function remove(t) {
   }
   if (t.kind === "discussion-comment") {
     await github("POST", "/graphql", {
-      query: "mutation($id: ID!) { deleteDiscussionComment(input: {id: $id}) { clientMutationId } }",
+      query:
+        "mutation($id: ID!) { deleteDiscussionComment(input: {id: $id}) { clientMutationId } }",
       variables: { id: String(t.nodeId) },
     });
     return "discussion comment deleted";
@@ -297,9 +368,11 @@ async function main() {
   const event = JSON.parse(readFileSync(String(process.env.GITHUB_EVENT_PATH), "utf8"));
   const t = target(eventName, event);
   if (!t) return console.log(`spam-guard: ${eventName} not handled`);
-  if (String(t.sender ?? "").toLowerCase() === MAINTAINER) return console.log("spam-guard: edited by the maintainer, skipped");
+  if (String(t.sender ?? "").toLowerCase() === MAINTAINER)
+    return console.log("spam-guard: edited by the maintainer, skipped");
   const result = decide(t);
-  if (!result.spam) return console.log(`spam-guard: ${result.skipped ? "trusted author, skipped" : "no match"}`);
+  if (!result.spam)
+    return console.log(`spam-guard: ${result.skipped ? "trusted author, skipped" : "no match"}`);
   console.log(`spam-guard: match (${result.reasons.join("; ")})`);
   let outcome;
   let failed = false;
@@ -311,7 +384,8 @@ async function main() {
     outcome = `NOT removed (${error instanceof Error ? error.message : "error"}) – remove it by hand`;
   }
   console.log(`spam-guard: ${outcome}`);
-  if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary(t, result, outcome));
+  if (process.env.GITHUB_STEP_SUMMARY)
+    appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary(t, result, outcome));
   if (failed) process.exitCode = 1;
 }
 
