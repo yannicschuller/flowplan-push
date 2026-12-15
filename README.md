@@ -383,55 +383,86 @@ must stay publicly accessible.
 An optional web dashboard at `https://push.example.com/admin` for the operator. It is **off
 unless configured** (every `/admin` path answers 404) and sits behind an OpenID Connect login
 with your own identity provider (Authentik, Keycloak, Pocket ID, Zitadel, Google, …).
-It looks like the administration of the Flowplan app itself: the same colours (light and dark,
-following the system setting), type (Instrument Sans, Instrument Serif, JetBrains Mono, served
-by the relay), icons (Phosphor), logo, cards, badges, tables and live sparklines.
+It has the look of flowplan.org and of the Flowplan operator dashboard (flowplan-admin): Inter
+and Inter Tight (headings), JetBrains Mono, Phosphor icons, light and dark following the system
+setting, all served by the relay. Every page starts with a header that has **one status line**
+(the relay's overall state first) and its main action; the one main list follows, the rest is
+folded or in tabs. On a phone the pages never scroll sideways: lists become cards, filters open
+in a bottom sheet, the main action sits in a fixed bar above the page tabs. English only.
 
-What it shows, refreshed every 5 seconds:
+**The overall state** is derived from the pause, the database, both providers, the active
+alerts and the notable instances: *All fine* only when none of them has anything to say,
+*Needs attention* with the reasons otherwise, and the critical reason itself (for example
+*Sending is paused* or *APNs refuses the relay's key*) when one is critical. While sending is
+paused, every page shows a red notice with the way to resume.
 
-- **Health**: APNs and FCM configured, time of the last successful delivery and of the last
-  error (with the provider's reason), database, uptime, version and commit, emergency pause.
-- **Live counters** per minute over the last hour (inline sparklines): messages by result
-  (`ok`, `gone`, `forbidden`, `invalid`, `rate_limited`, `error`), authentication failures by
-  reason (bad signatures, replays, stale timestamps, unknown keys), rate-limit hits by scope,
-  refused requests (blocked instance or IP, paused).
-- **Registrations**: total, per platform, new in the last 24 hours, number of instances.
-- **Top instances** by volume: messages in the last hour and 24 hours, devices, error rate,
-  last seen, blocked state. Each has a **detail page** (also linked from the notable instances
-  and the blocked list) with devices per platform and environment, results over 1 h / 24 h /
-  30 days, its **history** over 24 h / 7 / 30 days (messages by result, active devices by
-  platform, new and removed devices per day), last message and last device activity, auth
-  failures, rate-limit hits, recent events and the block / delete actions. Events are
-  anonymized: hashed 10-character device ids, IPs truncated to /24 (IPv4) or /48 (IPv6), never
-  tokens or payloads.
-- **Notable instances**: instances with a high error rate (default ≥ 20 % in 24 h with at
-  least 20 messages), a sudden jump in volume (last hour above 5× the median of its hourly
-  volume over the previous 7 days, at least 50 messages) or silent for some days (default 3)
-  after having sent, while devices are still registered. Thresholds are set on the Alerts page.
-- **Trends** with a range switch **1 h / 24 h / 7 days / 30 days** (1 h per minute, 24 h and 7
-  days per hour, 30 days per 6 hours), as server-rendered SVG charts (no chart library, no
-  script; hover a bar or point for its exact numbers; the charts are rendered when the page
-  loads, unlike the live counters):
-  - messages by result (stacked bars);
-  - **delivery rate** per provider (APNs vs FCM): delivered ÷ handed to the provider (`ok`,
-    `gone`, `invalid`, `error`; `forbidden` and `rate_limited` never reach a provider);
-  - **provider response time** p50 and p95 per provider (each APNs/FCM call, including its one
-    retry);
-  - **failures by reason** per provider (the provider's reason of `error` and `invalid`, top
-    five plus "other"); credential errors (APNs key, FCM service account) are shown in red and
-    counted separately;
-  - **devices**: active devices (used within 30 days) per platform, new and removed devices per
+The pages (live values refresh every 5 seconds on the overview and the instance page):
+
+- **Overview** (`/admin`): the state, sending active or paused, APNs and FCM, the delivery rate
+  of 24 hours, devices and instances in the status line; **Pause all sending …** as the main
+  action (**Resume sending …** while paused); **Needs attention**: every reason with a link and
+  the notable instances with their row actions; messages per minute over the last hour; the
+  latest admin actions (folded).
+- **Delivery** (`/admin/delivery?range=1h|24h|7d|30d&tab=…`): **providers** APNs and FCM with
+  their state, delivered share over 1 hour and 24 hours, p95 response time, failures and
+  credential errors, the last answer and the failures in a row; the **recent failures** (the
+  last 50 deliveries with status `error` or `invalid`: time, provider, platform, the provider's
+  reason and the instance, in memory only, no device data); **Check credentials** (below); and
+  the charts as tabs over the chosen range (1 h per minute, 24 h and 7 days per hour, 30 days per
+  6 hours; server-rendered SVG, no chart library, point at a bar for its numbers):
+  - *Results*: messages by result (stacked bars);
+  - *Providers*: **delivery rate** per provider (delivered ÷ handed to the provider: `ok`,
+    `gone`, `invalid`, `error`; `forbidden` and `rate_limited` never reach a provider),
+    **response time** p50 and p95 (each APNs/FCM call including its one retry) and **failures by
+    reason** (top five plus "other"; credential errors in red and counted separately);
+  - *Message types*: messages, delivered share, failures and refusals per type (`alert`,
+    `background`, `liveactivity`, `widgets`, `call` for a ring, `call_end`);
+  - *Devices*: active devices (used within 30 days) per platform, new and removed devices per
     day (removed = `gone` from the provider, mostly uninstalled apps; expired after 180 days
-    unused; unregistered by the app or deleted by an admin), and a table per platform and
-    environment (production/sandbox). Daily granularity: 7 days for the short ranges, 30 days
-    for the 30-day range.
-- **Alerts** page: alert channels (configured or not, never the secrets), the current state of
-  every alert rule, the rule and notable-instance thresholds, and **Send test alert**.
-- **Blocked instances** and **blocked IP ranges** with reason, time, expiry and who blocked
-  them; the **audit log** of every admin action.
+    unused; unregistered by the app or deleted by an admin) and a list per platform and
+    environment. Daily granularity: 7 days for the short ranges, 30 days for the 30-day range.
+- **Instances** (`/admin/instances?q=…&status=notable|blocked|silent|abuse&sort=…`): every
+  instance with devices, traffic or a block: messages in 1 hour and 24 hours, devices, error
+  rate, failed authentications, rate-limited messages, last seen, and its **abuse signals** as
+  badges (in 24 hours: at least 10 failed authentications, any rate-limited message, 200 or more
+  registrations, and the notable kinds below). Search, filter and sort; each row has a menu with
+  *Block …* or *Unblock …* and *Delete registrations …*. Each instance has a **detail page**
+  (`/admin/instance?origin=…&range=24h|7d|30d`) with its state, messages by result, results over
+  1 h / 24 h / 30 days, abuse signals, devices per day, recent events (hashed 10-character device
+  ids, IPs truncated to /24 or /48, never tokens or payloads) and its actions.
+- **Notable instances** (on the overview, as an instance filter and optionally as an alert):
+  a high error rate (default ≥ 20 % in 24 h with at least 20 messages), a sudden jump in volume
+  (last hour above 5× the median of its hourly volume over the previous 7 days, at least 50
+  messages) or silent for some days (default 3) after having sent, while devices are still
+  registered.
+- **Protection** (`/admin/protection?tab=networks|instances|ranges`): failed authentications,
+  rate-limit hits and refused requests of the last hour; **registrations by network**: the
+  registrations of the last hour grouped by /24 (IPv4) or /48 (IPv6) network with the instances
+  they registered for, each with **Block range …** (in memory only, never a full address); the
+  blocked instances and blocked IP ranges with reason, expiry, who blocked them and *Unblock …*;
+  *Purge expired registrations …*.
+- **Alerts** (`/admin/alerts`): the state of every alert rule, **Send test alert**, **Send report
+  now**, and one form with every rule, the notable-instance thresholds and the report, saved with
+  the bar at the bottom ([Alerts and reports](#8-operations)).
+- **Audit log** (`/admin/audit?q=…&action=…&actor=…&period=24h|7d|30d`): search in who, target,
+  reason and action, filters, and **Export** as CSV or JSON (the filtered entries, at most
+  10,000; cells that a spreadsheet would read as a formula are prefixed with `'`; the export
+  itself is written to the audit log).
 
-What it can do (each action has a confirmation step, needs a reason and is written to the
-append-only audit log with who, when, what, reason and client IP, and to the log output):
+**Check credentials** (Delivery page) proves that Apple and Google accept the relay's
+credentials without sending a notification to anyone: APNs gets a background push for a device
+token that cannot exist (64 zeros) – Apple checks the provider token first, so
+`BadDeviceToken` means the key is accepted and `InvalidProviderToken`, `ExpiredProviderToken`
+or `Forbidden` mean it is refused; FCM gets a fresh OAuth token from Google and a
+`validate_only` request to an unused topic, which Google validates but never delivers. The
+result (accepted, refused or no answer, with the provider's code) is shown and written to the
+audit log. The relay's `.p8` key does not expire (it can only be revoked) and a service-account
+key file carries no expiry, so this check and the *credentials refused* alert are the way to
+notice a revoked key.
+
+What it can do (each action opens a focused form, then a confirmation page; it needs a reason
+and is written to the append-only audit log with who, when, what, reason and client IP, and to
+the log output; afterwards you are back on the page you came from):
 
 | Action | Effect |
 | --- | --- |
@@ -439,9 +470,11 @@ append-only audit log with who, when, what, reason and client IP, and to the log
 | Unblock instance | Normal service again |
 | Delete all registrations of an instance | Its relay tokens stop working at once; cannot be undone |
 | Block an IP or range for registrations (1 h – 30 d, at least /8 IPv4 or /16 IPv6) | `POST /v1/devices` from it gets `403 ip_blocked`; sends are not affected (they are signed) |
+| Block range from the registrations by network (1 h – 30 d, exactly one /24 IPv4 or /48 IPv6) | The same, listed under blocked IP ranges and removable there; never wider than that network |
 | **Pause all sending** (kill switch) | Every `POST /v1/send` gets `503 relay_paused` with `Retry-After: 300`, before any processing: no key fetch, nothing reaches Apple or Google. Registrations keep working. Survives restarts until resumed. Metric `flowplan_push_sending_paused` = 1 |
 | Resume sending | Ends the pause |
 | Purge expired registrations now | Same as the hourly job |
+| Check credentials, send test alert, send report now, save alert settings, export the audit log | Recorded in the audit log with their result |
 
 The CLI has the same actions (they write audit entries with actor `cli`), so you can still act
 when the identity provider is down.
@@ -599,16 +632,20 @@ environment, provider and time: no per-device analytics, no new per-device data,
 
 The counters are written every 10 seconds, so they survive restarts; old rows are pruned
 hourly. Latency percentiles are computed from the histogram, never from single requests.
-Provider health and the recent events of the detail page are kept in memory only and start
-empty after a restart. All queries are bounded by their range and use the tables' keys or
+Provider health, the recent failures, the registrations by network and the recent events of
+the detail page are kept in memory only and start empty after a restart. All queries are bounded by their range and use the tables' keys or
 indexes. Device history starts with the upgrade that introduced `device_daily` (schema 4).
 
-**Endpoints** (all under `/admin`): `GET /admin?range=1h|24h|7d|30d` (dashboard or sign-in page), `GET /admin/login`,
-`GET /admin/callback`, `POST /admin/logout`, `GET /admin/instance?origin=…&range=24h|7d|30d`,
-`GET /admin/audit`, `POST /admin/action`, `GET /admin/alerts`, `POST /admin/alerts` (save
-thresholds), `POST /admin/alerts/test`, `GET /admin/api/summary`,
-`GET /admin/api/instance?origin=…` (JSON for the live refresh, session required),
-`GET /admin/assets/admin.js|admin.css|icon.svg|fonts/*.woff2` (`?v=<content hash>`).
+**Endpoints** (all under `/admin`): `GET /admin` (overview or sign-in page), `GET /admin/login`,
+`GET /admin/callback`, `POST /admin/logout`, `GET /admin/delivery`, `GET /admin/instances`,
+`GET /admin/instance?origin=…&range=24h|7d|30d`, `GET /admin/protection`, `GET /admin/alerts`,
+`GET /admin/audit`, `GET /admin/audit/export?format=csv|json` (with the audit filters),
+`GET /admin/act?action=…` (the focused form of an action; changes nothing), `POST /admin/action`
+(review, then confirm), `POST /admin/alerts` (save the settings), `POST /admin/alerts/test`,
+`POST /admin/alerts/report`, `POST /admin/credentials/check`, `GET /admin/api/summary`,
+`GET /admin/api/instance?origin=…`, `GET /admin/api/protection` (JSON, session required),
+`GET /admin/assets/admin.js|admin.css|icon.svg|fonts/*.woff2` (`?v=<content hash>`). These are
+the dashboard's own pages, not part of the relay's API or of PROTOCOL.md.
 
 ### 8. Operations
 
@@ -693,12 +730,25 @@ Everything else is set on the dashboard's **Alerts** page, and every change is i
 | Error rate | more than 10 % of all messages had status `error` over 15 minutes, with at least 20 messages |
 | Credentials refused | at least 1 delivery in 15 minutes refused because of the relay's own credentials: APNs `InvalidProviderToken`, `ExpiredProviderToken`, `MissingProviderToken`, `BadCertificate*`, `Forbidden`, `TopicDisallowed`; FCM `UNAUTHENTICATED`, `PERMISSION_DENIED`, `THIRD_PARTY_AUTH_ERROR`, or Google refusing the service account's OAuth token |
 | Auth failures | at least 200 failed send authentications (bad signature, stale timestamp, unknown key, replay) in 10 minutes |
+| Sending paused | the kill switch has been on for 60 minutes (0 = at once), so a forgotten pause is noticed |
+| Old storage key | registrations are still encrypted with an old `RELAY_STORAGE_KEY` (run `admin rotate-keys`) |
+| Notable instances | an instance crosses a notable threshold (off by default; the dashboard shows them anyway) |
 
 Rules are evaluated every minute. A problem that starts sends **one** alert; while it lasts,
 nothing more. When it is over, a **resolved** message follows. A problem that comes back
 within the **cooldown** (default 60 minutes after the last alert) is recorded but not sent
 again (and gets no resolved message). The state is kept in the database, so a restart neither
 repeats nor forgets an alert. Each rule can be switched off, and each channel too.
+
+**Report by e-mail.** On the Alerts page the relay can also send a **daily** or **weekly**
+report to `ALERT_EMAIL_TO` (off by default; at a full hour UTC, weekly on a chosen weekday):
+the overall state with its reasons; messages by result and by type; the delivery rate and p95
+response time per provider and credential errors; devices with the new, uninstalled, expired and
+deleted ones; instances with devices and those that sent; the top five instances; the notable
+instances; active alerts and a pause; failed authentications, rate-limit hits, refused requests
+and blocks; and the admin actions of the period. Counts and instance origins only, never device
+data or IP addresses. A report is sent once per slot and skipped when the relay was down for
+more than six hours past it; **Send report now** sends one at once (audited).
 
 Webhook formats (chosen on the Alerts page):
 
@@ -895,12 +945,12 @@ implementation against them. The instance and app implementations should do the 
 
 ### Third-party notices
 
-The admin dashboard ships these files from the Flowplan app unchanged:
+The admin dashboard ships these files unchanged (the fonts as in flowplan-admin):
 
 | Files | Project | License |
 | --- | --- | --- |
-| `assets/fonts/instrument-sans-*.woff2` | [Instrument Sans](https://github.com/Instrument/instrument-sans) | SIL Open Font License 1.1, [`assets/fonts/LICENSE-InstrumentSans.txt`](assets/fonts/LICENSE-InstrumentSans.txt) |
-| `assets/fonts/instrument-serif-*.woff2` | [Instrument Serif](https://github.com/Instrument/instrument-serif) | SIL Open Font License 1.1, [`assets/fonts/LICENSE-InstrumentSerif.txt`](assets/fonts/LICENSE-InstrumentSerif.txt) |
+| `assets/fonts/inter-*.woff2` (not `inter-tight-*`) | [Inter](https://github.com/rsms/inter) | SIL Open Font License 1.1, [`assets/fonts/LICENSE-Inter.txt`](assets/fonts/LICENSE-Inter.txt) |
+| `assets/fonts/inter-tight-*.woff2` | [Inter Tight](https://github.com/rsms/inter-tight) | SIL Open Font License 1.1, [`assets/fonts/LICENSE-InterTight.txt`](assets/fonts/LICENSE-InterTight.txt) |
 | `assets/fonts/jetbrains-mono-*.woff2` | [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) | SIL Open Font License 1.1, [`assets/fonts/LICENSE-JetBrainsMono.txt`](assets/fonts/LICENSE-JetBrainsMono.txt) |
 | Icon paths in `src/admin/icons.ts` | [Phosphor Icons](https://phosphoricons.com) | MIT, [`assets/LICENSE-PhosphorIcons.txt`](assets/LICENSE-PhosphorIcons.txt) |
 

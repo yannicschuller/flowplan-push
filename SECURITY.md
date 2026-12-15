@@ -140,13 +140,22 @@ operator (`SMTP_HOST`, `ALERT_EMAIL_TO`, `ALERT_WEBHOOK_URL`); the dashboard can
 thresholds and switch channels off, but cannot set or reveal a destination or credential, so a
 hijacked admin session cannot redirect alerts. SMTP uses STARTTLS or TLS (TLS 1.2+) unless the
 operator explicitly chooses `SMTP_SECURE=none`, which is refused together with a password.
-Webhook requests follow no redirects and time out after 10 s. Alerts carry counts and problem
-names only.
+Webhook requests follow no redirects and time out after 10 s. Alerts and the e-mail report
+carry counts, problem names and instance origins only; the report goes only to `ALERT_EMAIL_TO`.
 
 **Data exposure.** The dashboard shows aggregate counters, instance origins, registration counts,
-hashed 10-character device ids and IPs truncated to /24 or /48 in recent events. It never shows
+hashed 10-character device ids and IPs truncated to /24 or /48 in recent events, and the
+registrations of the last hour per /24 or /48 network (in memory only, never a full address).
+Recent failures carry the provider's reason and the instance, no device data. It never shows
 device tokens, relay tokens, payloads, signatures, keys or secrets (tested). The audit log keeps
-the full client IP of *administrators*, which the operator needs for accountability.
+the full client IP of *administrators*, which the operator needs for accountability; its CSV and
+JSON export needs a session, is itself audited, and neutralises cells a spreadsheet would run
+as a formula. The "block range" from the network list is bounded to exactly one /24 or /48 and
+always expires. Actions start on a focused form (a GET that changes nothing) and still need the
+review and the HMAC-bound confirmation; the page an action returns to is limited to the
+dashboard's own pages. **Check credentials** sends no notification: APNs gets a background push
+for a device token that cannot exist (64 zeros), FCM a `validate_only` request to an unused
+topic; the result is audited.
 
 **Residual risk.** Whoever controls an admin account at the identity provider controls the relay's
 operator functions, and a compromised identity provider can mint tokens for any account. The
