@@ -81,6 +81,94 @@ export function parseIpRange(raw: string | undefined): string {
   return c.text;
 }
 
+/**
+ * One network for "Block range" from the registrations-by-network list: an
+ * IPv4 /24 or an IPv6 /48 exactly (never wider), written as its network.
+ */
+export function parseNetworkPrefix(raw: string | undefined): string {
+  const c = parseCidr(raw ?? "");
+  if (!c || !(raw ?? "").includes("/"))
+    throw new ActionError("expected a network like 203.0.113.0/24 or 2001:db8:1::/48");
+  if ((c.family === "ipv4" && c.prefix !== 24) || (c.family === "ipv6" && c.prefix !== 48))
+    throw new ActionError("only an IPv4 /24 or an IPv6 /48 can be blocked from this list");
+  return c.text;
+}
+
+/** Filters of the audit log page and its export. */
+export interface AuditFilter {
+  /** Free text in actor, target, reason and action. */
+  q?: string;
+  action?: string;
+  actor?: string;
+  /** Only entries at or after this unix time. */
+  since?: number;
+}
+
+const AUDIT_ROW_SQL = "SELECT * FROM admin_audit";
+
+interface AuditRow {
+  id: number;
+  at: number;
+  actor: string;
+  actor_sub: string | null;
+  action: string;
+  target: string | null;
+  reason: string | null;
+  ip: string | null;
+  details: string | null;
+}
+
+function toEntry(r: AuditRow): AuditEntry {
+  let details: Record<string, unknown> | null = null;
+  try {
+    details = r.details ? (JSON.parse(r.details) as Record<string, unknown>) : null;
+  } catch {
+    details = null;
+  }
+  return {
+    id: r.id,
+    at: r.at,
+    actor: r.actor,
+    actorSub: r.actor_sub,
+    action: r.action,
+    target: r.target,
+    reason: r.reason,
+    ip: r.ip,
+    details,
+  };
+}
+
+/** WHERE clause and parameters of an audit filter (LIKE with escaped wildcards). */
+function auditWhere(f: AuditFilter, beforeId?: number): { sql: string; params: unknown[] } {
+  const parts: string[] = [];
+  const params: unknown[] = [];
+  if (beforeId) {
+    parts.push("id < ?");
+    params.push(beforeId);
+  }
+  if (f.action) {
+    parts.push("action = ?");
+    params.push(f.action);
+  }
+  if (f.actor) {
+    parts.push("actor = ?");
+    params.push(f.actor);
+  }
+  if (f.since) {
+    parts.push("at >= ?");
+    params.push(f.since);
+  }
+  const q = (f.q ?? "").trim().slice(0, 100);
+  if (q) {
+    const like = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+    parts.push(
+      "(actor LIKE ? ESCAPE '\\' OR target LIKE ? ESCAPE '\\' OR reason LIKE ? ESCAPE '\\' OR action LIKE ? ESCAPE '\\')",
+    );
+    params.push(like, like, like, like);
+  }
+  return { sql: parts.length ? ` WHERE ${parts.join(" AND ")}` : "", params };
+}
+
 export class AdminActions {
   readonly store: Store;
   private readonly logger: Logger;
@@ -122,40 +210,39 @@ export class AdminActions {
   }
 
   listAudit(limit = 50, beforeId?: number): AuditEntry[] {
+    return this.searchAudit({}, limit, beforeId);
+  }
+
+  /** Audit entries matching the filter, newest first (keyset pagination by id). */
+  searchAudit(f: AuditFilter, limit = 100, beforeId?: number): AuditEntry[] {
+    const w = auditWhere(f, beforeId);
     const rows = this.store.db
-      .prepare(
-        `SELECT * FROM admin_audit ${beforeId ? "WHERE id < ?" : ""} ORDER BY id DESC LIMIT ?`,
-      )
-      .all(...(beforeId ? [beforeId, limit] : [limit])) as Array<{
-      id: number;
-      at: number;
-      actor: string;
-      actor_sub: string | null;
-      action: string;
-      target: string | null;
-      reason: string | null;
-      ip: string | null;
-      details: string | null;
-    }>;
-    return rows.map((r) => {
-      let details: Record<string, unknown> | null = null;
-      try {
-        details = r.details ? (JSON.parse(r.details) as Record<string, unknown>) : null;
-      } catch {
-        details = null;
-      }
-      return {
-        id: r.id,
-        at: r.at,
-        actor: r.actor,
-        actorSub: r.actor_sub,
-        action: r.action,
-        target: r.target,
-        reason: r.reason,
-        ip: r.ip,
-        details,
-      };
-    });
+      .prepare(`${AUDIT_ROW_SQL}${w.sql} ORDER BY id DESC LIMIT ?`)
+      .all(...(w.params as Array<string | number>), limit) as unknown as AuditRow[];
+    return rows.map(toEntry);
+  }
+
+  /** Number of entries matching the filter. */
+  countAudit(f: AuditFilter): number {
+    const w = auditWhere(f);
+    return (
+      this.store.db
+        .prepare(`SELECT COUNT(*) AS n FROM admin_audit${w.sql}`)
+        .get(...(w.params as Array<string | number>)) as { n: number }
+    ).n;
+  }
+
+  /** Distinct actions and actors (for the filter selects). */
+  auditFacets(): { actions: string[]; actors: string[] } {
+    const col = (c: "action" | "actor") =>
+      (
+        this.store.db
+          .prepare(
+            `SELECT ${c} AS v, MAX(id) AS m FROM admin_audit GROUP BY ${c} ORDER BY m DESC LIMIT 100`,
+          )
+          .all() as Array<{ v: string }>
+      ).map((r) => r.v);
+    return { actions: col("action").sort(), actors: col("actor") };
   }
 
   blockInstance(
@@ -182,10 +269,16 @@ export class AdminActions {
     return { auditId: this.audit(actor, "delete_instance", origin, reason, { deleted }), deleted };
   }
 
-  blockIp(actor: Actor, cidr: string, reason: string | null, durationSeconds: number) {
+  blockIp(
+    actor: Actor,
+    cidr: string,
+    reason: string | null,
+    durationSeconds: number,
+    details: Record<string, unknown> = {},
+  ) {
     const expiresAt = this.store.nowSeconds() + durationSeconds;
     this.store.blockIp(cidr, reason, expiresAt, actor.id);
-    return this.audit(actor, "block_ip", cidr, reason, { expiresAt });
+    return this.audit(actor, "block_ip", cidr, reason, { expiresAt, ...details });
   }
 
   unblockIp(actor: Actor, cidr: string, reason: string | null) {

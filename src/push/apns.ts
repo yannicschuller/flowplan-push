@@ -2,7 +2,7 @@ import { type KeyObject, sign } from "node:crypto";
 import http2 from "node:http2";
 import type { ApnsConfig } from "../config.ts";
 import type { Environment } from "../db.ts";
-import { type DeliveryResult, retryDelayMs, sleep } from "./types.ts";
+import { type CredentialCheck, type DeliveryResult, retryDelayMs, sleep } from "./types.ts";
 
 /**
  * APNs provider client: token-based auth (ES256 JWT, cached 45 min) over one
@@ -213,6 +213,26 @@ export class ApnsClient {
     }
   }
 
+  /**
+   * Credential check without a notification: a background push to a device
+   * token that cannot exist (64 zeros). APNs checks the provider token first,
+   * so `BadDeviceToken` proves the key is accepted, while
+   * `InvalidProviderToken`, `ExpiredProviderToken`, `Forbidden`, … mean it is
+   * refused. Nothing reaches any device.
+   */
+  async checkCredentials(topic: string, environment: Environment = "production") {
+    const res = await this.send({
+      deviceToken: CHECK_DEVICE_TOKEN,
+      environment,
+      topic,
+      pushType: "background",
+      priority: 5,
+      expiration: 0,
+      payload: { aps: { "content-available": 1 } },
+    });
+    return interpretApnsCheck(res);
+  }
+
   close(): void {
     this.closed = true;
     for (const s of this.sessions.values()) s.close();
@@ -239,4 +259,30 @@ export function mapApnsResponse(
   if (status === 413) return "invalid";
   if (status === 429 || status >= 500) return "retry";
   return "error";
+}
+
+/** A device token no device can have: the credential check's target. */
+export const CHECK_DEVICE_TOKEN = "0".repeat(64);
+
+/** Maps the answer to the credential check's push (see ApnsClient.checkCredentials). */
+export function interpretApnsCheck(res: DeliveryResult): CredentialCheck {
+  const reason = res.reason ?? "";
+  if (res.status === "gone" || reason === "BadDeviceToken" || reason === "TopicDisallowed")
+    // The token (or the topic) was judged, so the provider token was accepted.
+    return { provider: "apns", ok: true, detail: reason || res.status };
+  if (res.status === "ok") return { provider: "apns", ok: true, detail: "accepted" };
+  if (
+    [
+      "InvalidProviderToken",
+      "ExpiredProviderToken",
+      "MissingProviderToken",
+      "Forbidden",
+      "BadCertificate",
+      "BadCertificateEnvironment",
+    ].includes(reason)
+  )
+    return { provider: "apns", ok: false, detail: reason };
+  if (reason === "network" || reason === "closed" || /^HTTP 5/.test(reason))
+    return { provider: "apns", ok: null, detail: reason };
+  return { provider: "apns", ok: null, detail: reason || res.status };
 }

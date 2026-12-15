@@ -1,6 +1,6 @@
 import { sign } from "node:crypto";
 import type { FcmConfig } from "../config.ts";
-import { type DeliveryResult, retryDelayMs, sleep } from "./types.ts";
+import { type CredentialCheck, type DeliveryResult, retryDelayMs, sleep } from "./types.ts";
 
 /**
  * FCM HTTP v1 client. OAuth2 access tokens are obtained with a self-signed
@@ -13,6 +13,8 @@ export const FCM_ORIGIN = "https://fcm.googleapis.com";
 const SCOPE = "https://www.googleapis.com/auth/firebase.messaging";
 const REQUEST_TIMEOUT_MS = 10_000;
 export const FCM_MAX_DATA_BYTES = 4096;
+/** Topic of the credential check's validate-only request (no app subscribes to it). */
+export const CHECK_TOPIC = "flowplan-push-credential-check";
 
 export interface FcmMessage {
   token: string;
@@ -116,6 +118,47 @@ export class FcmClient {
       this.pending = null;
     });
     return this.pending;
+  }
+
+  /**
+   * Credential check without a notification: an OAuth token from Google and
+   * a `validate_only` request to a topic nobody subscribes to. FCM validates
+   * the request and the credentials but never delivers it.
+   */
+  async checkCredentials(): Promise<CredentialCheck> {
+    let token: string;
+    try {
+      this.access = null; // always prove a fresh token request
+      token = await this.accessToken();
+    } catch (e) {
+      if (e instanceof FcmTokenRejected)
+        return { provider: "fcm", ok: false, detail: `oauth_token_rejected (HTTP ${e.status})` };
+      return { provider: "fcm", ok: null, detail: "oauth_unreachable" };
+    }
+    const url = `${this.fcmOrigin}/v1/projects/${encodeURIComponent(this.cfg.projectId)}/messages:send`;
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json; charset=utf-8",
+        },
+        body: JSON.stringify({
+          validate_only: true,
+          message: { topic: CHECK_TOPIC, data: { check: "1" } },
+        }),
+        redirect: "error",
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+      const text = await res.text();
+      if (res.status === 200) return { provider: "fcm", ok: true, detail: "validated" };
+      const code = parseFcmError(text.slice(0, 16 * 1024)) ?? `HTTP ${res.status}`;
+      if (res.status === 401 || res.status === 403)
+        return { provider: "fcm", ok: false, detail: code };
+      return { provider: "fcm", ok: null, detail: code };
+    } catch {
+      return { provider: "fcm", ok: null, detail: "network" };
+    }
   }
 
   async send(msg: FcmMessage): Promise<DeliveryResult> {

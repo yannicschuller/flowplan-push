@@ -189,6 +189,21 @@ export class Notifier {
     return this.transport;
   }
 
+  /** One plain e-mail (the report) to ALERT_EMAIL_TO; null when e-mail is not configured. Never throws. */
+  async sendEmail(subject: string, text: string): Promise<ChannelResult | null> {
+    const e = this.config.email;
+    if (!e) return null;
+    try {
+      await this.mailer().sendMail({ from: e.from, to: e.to, subject, text });
+      this.opts.logger.info("report sent", { channel: "email" });
+      return { channel: "email", ok: true };
+    } catch (err) {
+      const code = errorCode(err);
+      this.opts.logger.warn("report not delivered", { channel: "email", code });
+      return { channel: "email", ok: false, error: code };
+    }
+  }
+
   /** Sends to every enabled and configured channel; never throws. */
   async send(
     m: AlertMessage,

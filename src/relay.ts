@@ -366,11 +366,12 @@ export class Relay {
     const results: MessageResult[] = new Array(rawMessages.length);
     const tasks: Array<{ index: number; msg: Message; rec: DeviceRecord }> = [];
     const counts = new Map<string, number>();
-    const count = (platform: string, status: string, reason?: string) => {
+    const count = (platform: string, status: string, reason?: string, msg?: Message) => {
       const k = `${platform}|${status}`;
       counts.set(k, (counts.get(k) ?? 0) + 1);
       this.d.metrics.messages({ platform, status });
-      this.events.message({ instance, platform, status, reason });
+      const type = msg ? (msg.call ? "call" : msg.type) : undefined;
+      this.events.message({ instance, platform, status, reason, type });
     };
 
     rawMessages.forEach((raw, index) => {
@@ -385,7 +386,7 @@ export class Relay {
       // Unknown, expired or foreign tokens are indistinguishable for the caller.
       if (!rec || rec.instance !== instance || !this.allowedBundles.has(rec.bundleId)) {
         results[index] = { status: "forbidden" };
-        count("unknown", "forbidden");
+        count("unknown", "forbidden", undefined, msg);
         return;
       }
       // Per-token widget budget: checked before the instance budget so a
@@ -397,7 +398,7 @@ export class Relay {
           results[index] = { status: "rate_limited", retryAfter: w.retryAfter };
           this.d.metrics.rateLimited({ scope: "widget_token" });
           this.events.rateLimited({ scope: "widget_token", instance });
-          count(rec.platform, "rate_limited");
+          count(rec.platform, "rate_limited", undefined, msg);
           return;
         }
       }
@@ -407,7 +408,7 @@ export class Relay {
         results[index] = { status: "rate_limited", retryAfter: rl.retryAfter };
         this.d.metrics.rateLimited({ scope: "instance_messages" });
         this.events.rateLimited({ scope: "instance_messages", instance });
-        count(rec.platform, "rate_limited");
+        count(rec.platform, "rate_limited", undefined, msg);
         return;
       }
       tasks.push({ index, msg, rec });
@@ -438,7 +439,7 @@ export class Relay {
         });
       }
       results[index] = { status: res.status };
-      count(rec.platform, res.status, res.reason);
+      count(rec.platform, res.status, res.reason, msg);
     });
 
     try {

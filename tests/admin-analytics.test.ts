@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
-import { getAlertSettings } from "../src/settings.ts";
+import { getAlertSettings, getNotableSettings } from "../src/settings.ts";
 import { type AdminApp, startAdminApp } from "./admin-helpers.ts";
 
 const SMTP_PASS = "smtp-password-must-never-show-0123";
@@ -82,26 +82,33 @@ function seed(app: AdminApp["app"]) {
 }
 
 describe("admin analytics pages", () => {
-  it("renders the trends for every range, server-side and CSP-safe", async () => {
+  it("renders the delivery charts for every range and view, server-side and CSP-safe", async () => {
     const { t, cookie } = await start();
     const inst = seed(t.app);
+    const expect: Record<string, RegExp[]> = {
+      results: [/Messages by result/],
+      providers: [/Delivery rate/, /Response time/, /APNs: failures by reason/],
+      types: [/By message type/],
+      devices: [/Active devices by platform/],
+    };
     for (const range of ["1h", "24h", "7d", "30d"]) {
-      const r = await t.req(`/admin?range=${range}`, { cookie });
-      assert.equal(r.status, 200);
-      assertCspSafe(r);
-      assert.match(
-        r.text,
-        new RegExp(`<a aria-current="true" href="/admin\\?range=${range}#trends">`),
-      );
-      assert.match(r.text, /Messages by result/);
-      assert.match(r.text, /Delivery rate/);
-      assert.match(r.text, /Response time/);
-      assert.match(r.text, /APNs: failures by reason/);
-      assert.match(r.text, /Active devices by platform/);
-      assert.match(r.text, /<svg viewBox="0 0 600 160" preserveAspectRatio="none" role="img"/);
+      for (const [tab, patterns] of Object.entries(expect)) {
+        const r = await t.req(`/admin/delivery?range=${range}&tab=${tab}`, { cookie });
+        assert.equal(r.status, 200);
+        assertCspSafe(r);
+        assert.match(
+          r.text,
+          new RegExp(
+            `<a href="/admin/delivery\\?range=${range}&amp;tab=${tab}" aria-current="true">`,
+          ),
+        );
+        for (const p of patterns) assert.match(r.text, p, `${range} ${tab}`);
+        if (tab !== "types")
+          assert.match(r.text, /<svg viewBox="0 0 600 160" preserveAspectRatio="none" role="img"/);
+      }
     }
-    const d = await t.req("/admin?range=24h", { cookie });
-    // Notable instance (30% errors) linked to its detail page, credential errors flagged.
+    // Notable instance (30% errors) on the overview, linked to its detail page.
+    const d = await t.req("/admin", { cookie });
     assert.match(
       d.text,
       new RegExp(
@@ -109,14 +116,24 @@ describe("admin analytics pages", () => {
       ),
     );
     assert.match(d.text, /high error rate/);
-    assert.match(d.text, /9 credential errors/);
     assert.match(
       d.text,
+      /data-k="status\.label">Needs attention</,
+      "never All fine with a failing instance",
+    );
+    const prov = await t.req("/admin/delivery?range=24h&tab=providers", { cookie });
+    assert.match(prov.text, /9 credential errors/);
+    const res = await t.req("/admin/delivery?range=24h", { cookie });
+    assert.match(
+      res.text,
       /<title>[^<]*ok 21 · gone 0 · forbidden 0 · invalid 0 · rate limited 0 · error 9<\/title>/,
     );
-    // Unknown range: the default.
-    const x = await t.req("/admin?range=99y", { cookie });
-    assert.match(x.text, /<a aria-current="true" href="\/admin\?range=24h#trends">/);
+    // Unknown range and view: the defaults.
+    const x = await t.req("/admin/delivery?range=99y&tab=nope", { cookie });
+    assert.match(
+      x.text,
+      /<a href="\/admin\/delivery\?range=24h&amp;tab=results" aria-current="true">/,
+    );
   });
 
   it("shows the history of one instance over 7 and 30 days", async () => {
@@ -127,14 +144,18 @@ describe("admin analytics pages", () => {
       const r = await t.req(`/admin/instance?origin=${enc}&range=${range}`, { cookie });
       assert.equal(r.status, 200);
       assertCspSafe(r);
-      assert.match(r.text, /History/);
+      assert.match(r.text, /Messages by result/);
       assert.match(r.text, /Notable:<\/strong> 30% errors in 24 h/);
       assert.match(r.text, /iOS app/);
-      assert.match(r.text, /name="action" value="block_instance"/, "actions are on the page");
-      assert.match(r.text, /name="action" value="delete_instance"/);
+      assert.match(
+        r.text,
+        /href="\/admin\/act\?action=block_instance&amp;origin=/,
+        "block in the head",
+      );
+      assert.match(r.text, /href="\/admin\/act\?action=delete_instance&amp;origin=/);
     }
     const def = await t.req(`/admin/instance?origin=${enc}`, { cookie });
-    assert.match(def.text, /aria-current="true" href="[^"]*range=7d#history"/);
+    assert.match(def.text, /href="[^"]*&amp;range=7d" aria-current="true"/);
   });
 
   it("alerts page: channels without secrets, settings saved with audit, validation", async () => {
@@ -143,14 +164,20 @@ describe("admin analytics pages", () => {
     const page = await t.req("/admin/alerts", { cookie });
     assert.equal(page.status, 200);
     assertCspSafe(page);
-    assert.match(page.text, /SMTP configured · to ops@example\.com/);
-    assert.match(page.text, /<code>ALERT_WEBHOOK_URL<\/code> is set/);
+    assert.match(page.text, /<strong>E-mail<\/strong> to ops@example\.com/);
+    assert.match(page.text, /<strong>Webhook<\/strong> json/);
     assert.ok(!page.text.includes(SMTP_PASS), "SMTP password never shown");
     assert.ok(!page.text.includes("secret-topic-token"), "webhook URL never shown");
     assert.ok(!page.text.includes("ntfy.example.com"));
 
     const csrf = t.csrfOf(page.text);
-    const fields: Record<string, string> = { csrf, form: "alerts" };
+    const fields: Record<string, string> = {
+      csrf,
+      form: "all",
+      reportFrequency: "off",
+      reportHour: "7",
+      reportWeekday: "1",
+    };
     for (const m of page.text.matchAll(/<input type="number" name="([^"]+)" value="([^"]+)"/g)) {
       fields[m[1] as string] = m[2] as string;
     }
@@ -162,8 +189,10 @@ describe("admin analytics pages", () => {
       "credentialsEnabled",
     ])
       fields[k] = "on";
-    // jumpFactor etc. belong to the other form; numbers with the same name are overwritten below.
+    // One form: the notable thresholds carry the prefix notable_.
+    assert.equal(fields.notable_errorRatePct, "20");
     Object.assign(fields, {
+      notable_errorRatePct: "35",
       webhookFormat: "discord",
       errorRatePct: "15",
       errorRateMinutes: "30",
@@ -185,6 +214,11 @@ describe("admin analytics pages", () => {
       (audit?.details?.changes as Record<string, unknown> | undefined)?.errorRatePct,
       [10, 15],
     );
+    assert.deepEqual(
+      (audit?.details?.changes as Record<string, unknown> | undefined)?.["notable.errorRatePct"],
+      [20, 35],
+    );
+    assert.equal(getNotableSettings(t.app.store).errorRatePct, 35);
     const after = await t.req(loc, { cookie });
     assert.match(after.text, /Saved \(audit #\d+\)/);
     assert.match(after.text, /<option value="discord" selected>/);
@@ -192,6 +226,13 @@ describe("admin analytics pages", () => {
     const bad = await t.req("/admin/alerts", { cookie, form: { ...fields, errorRatePct: "250" } });
     assert.equal(bad.status, 400);
     assert.match(bad.text, /Not saved: errorRatePct/);
+    assert.equal(getAlertSettings(t.app.store).errorRatePct, 15);
+    // Neither part is saved when the other is invalid.
+    const half = await t.req("/admin/alerts", {
+      cookie,
+      form: { ...fields, errorRatePct: "20", notable_silentDays: "99" },
+    });
+    assert.equal(half.status, 400);
     assert.equal(getAlertSettings(t.app.store).errorRatePct, 15);
 
     const notable = await t.req("/admin/alerts", {
@@ -208,8 +249,7 @@ describe("admin analytics pages", () => {
     });
     assert.equal(notable.status, 303);
     assert.equal(t.app.actions.listAudit(1)[0]?.action, "notable_settings");
-    const dash = await t.req("/admin", { cookie });
-    assert.match(dash.text, /Error rate ≥ 35% in 24 h/);
+    assert.equal(getNotableSettings(t.app.store).silentDays, 5);
 
     // CSRF and Origin are enforced like every other POST.
     assert.equal(
@@ -258,7 +298,10 @@ describe("admin analytics pages", () => {
     for (const sel of [
       ".tchart .ln",
       ".tchart .bar",
-      ".segmented a[aria-current]",
+      '.segmented a[aria-current="true"]',
+      ".dl-cards",
+      ".save-bar",
+      ".filter-sheet",
       ".legend .key",
       ".ccred",
     ])

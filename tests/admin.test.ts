@@ -169,7 +169,7 @@ describe("OIDC login", () => {
 
     const dash = await t.req("/admin", { cookie: r.cookie });
     assert.equal(dash.status, 200);
-    assert.match(dash.text, /Top instances/);
+    assert.match(dash.text, /Needs attention|All fine/);
     assert.match(dash.text, /admin@example.com/);
     const csp = dash.headers.get("content-security-policy") ?? "";
     assert.match(csp, /default-src 'none'/);
@@ -258,10 +258,11 @@ describe("OIDC login", () => {
     assert.deepEqual([...seen].sort(), [".css", ".js", ".svg", ".woff2"]);
     assert.ok([...urls].filter((u) => u.includes("/fonts/")).length >= 6, "all font files");
     // Without the current hash: served, but revalidated.
-    const stale = await t.req("/admin/assets/fonts/instrument-sans-latin.woff2?v=000000000000");
+    const stale = await t.req("/admin/assets/fonts/inter-latin.woff2?v=000000000000");
     assert.equal(stale.status, 200);
     assert.equal(stale.headers.get("cache-control"), "no-cache");
-    assert.equal((await t.req("/admin/assets/LICENSE-InstrumentSans.txt")).status, 404);
+    assert.equal((await t.req("/admin/assets/LICENSE-Inter.txt")).status, 404);
+    assert.equal((await t.req("/admin/assets/fonts/instrument-sans-latin.woff2")).status, 404);
     assert.equal((await t.req("/admin/assets/fonts/", { method: "POST" })).status, 404);
     const csp = page.headers.get("content-security-policy") ?? "";
     assert.match(csp, /font-src 'self'/);
@@ -1139,6 +1140,11 @@ describe("dashboard content", () => {
         cookie,
       }),
       await t.req("/admin/audit", { cookie }),
+      await t.req("/admin/delivery", { cookie }),
+      await t.req("/admin/instances", { cookie }),
+      await t.req("/admin/protection?tab=instances", { cookie }),
+      await t.req("/admin/protection", { cookie }),
+      await t.req("/admin/api/protection", { cookie }),
     ];
     for (const p of pages) assert.equal(p.status, 200);
     const all = pages.map((p) => p.text).join("\n");
@@ -1154,12 +1160,17 @@ describe("dashboard content", () => {
     for (const s of secrets) assert.ok(!all.includes(s), `leaked: ${s.slice(0, 12)}…`);
     assert.ok(!all.includes("eyJ"), "no JWTs");
 
-    const [dash, inst, api] = pages;
-    assert.match(dash?.text ?? "", /https:\/\/app\.example\.com/);
-    assert.match(dash?.text ?? "", /https:\/\/bad\.example\.com/);
-    assert.match(dash?.text ?? "", /ops@example\.com/);
-    assert.match(dash?.text ?? "", /invalid_signature/);
+    const [dash, inst, api, , , delivery, list, blocked, networks, protectionApi] = pages;
     assert.match(dash?.text ?? "", /<svg class="spark/);
+    assert.match(list?.text ?? "", /https:\/\/app\.example\.com/);
+    assert.match(list?.text ?? "", /https:\/\/bad\.example\.com/);
+    assert.match(blocked?.text ?? "", /ops@example\.com/);
+    assert.match(networks?.text ?? "", /invalid_signature/);
+    assert.match(networks?.text ?? "", /198\.51\.100\.0\/24/, "registrations by /24 network");
+    assert.match(delivery?.text ?? "", /UNAVAILABLE/, "recent failure with the provider's reason");
+    const pj = JSON.parse(protectionApi?.text ?? "{}");
+    assert.equal(pj.networks[0].prefix, "198.51.100.0/24");
+    assert.equal(pj.networks[0].registrations, 5);
     assert.match(inst?.text ?? "", /198\.51\.100\.0/, "truncated IP in events");
     assert.match(inst?.text ?? "", /abcdef0123/, "hashed short device id");
     const j = JSON.parse(api?.text ?? "{}");
@@ -1180,10 +1191,13 @@ describe("dashboard content", () => {
       by: "<b>me</b>",
     });
     const { cookie } = await t.login();
-    const dash = await t.req("/admin", { cookie });
-    assert.ok(!dash.text.includes("<img src=x"));
-    assert.ok(!dash.text.includes("<b>me</b>"));
-    assert.match(dash.text, /&lt;img src=x onerror=alert\(1\)&gt;&quot;&#39;/);
+    for (const path of ["/admin/protection?tab=instances", "/admin/instances"]) {
+      const page = await t.req(path, { cookie });
+      assert.ok(!page.text.includes("<img src=x"), path);
+      assert.ok(!page.text.includes("<b>me</b>"), path);
+    }
+    const blocked = await t.req("/admin/protection?tab=instances", { cookie });
+    assert.match(blocked.text, /&lt;img src=x onerror=alert\(1\)&gt;&quot;&#39;/);
   });
 });
 

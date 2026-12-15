@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Store } from "./db.ts";
 import { truncateIp } from "./log.ts";
+import { normalizeIp, parseCidr } from "./net/ip.ts";
 
 /**
  * Operational statistics for the admin dashboard.
@@ -19,14 +20,62 @@ import { truncateIp } from "./log.ts";
  *   err [provider:status:reason] global – provider reasons of gone/invalid/error
  *   lat [provider:bucket] global, latsum [provider] global (sum of ms) – provider
  *     response times as a fixed-bucket histogram (LATENCY_BUCKETS_MS)
+ *   mtype [type:status] global – messages by type (alert, background,
+ *     liveactivity, widgets, call_end, call) and result
  *
  * Nothing per device is stored here. Recent events (for the instance detail
- * page) live only in memory and carry hashed short device ids, never tokens.
+ * page), the recent provider failures and the registrations per network
+ * prefix (/24, /48) live only in memory and carry hashed short device ids or
+ * truncated networks, never tokens or full client addresses.
  */
 
 export const MINUTE_RETENTION = 120; // minutes
 export const HOURLY_RETENTION = 30 * 24; // hours
 const FLUSH_INTERVAL_MS = 10_000;
+/** Recent failed deliveries kept in memory (all providers). */
+export const RECENT_FAILURES = 50;
+/** Window and bound of the in-memory registrations per network prefix. */
+export const PREFIX_WINDOW_MS = 60 * 60_000;
+const MAX_PREFIX_EVENTS = 20_000;
+
+export const MESSAGE_TYPES = [
+  "alert",
+  "background",
+  "liveactivity",
+  "widgets",
+  "call",
+  "call_end",
+] as const;
+
+/** A failed delivery (status error or invalid), anonymised: no device, no token. */
+export interface FailureEvent {
+  at: number; // unix ms
+  provider: Provider | "none";
+  platform: string;
+  status: string;
+  reason: string;
+  instance: string;
+}
+
+/** Registrations of the last hour from one network (/24 for IPv4, /48 for IPv6). */
+export interface PrefixActivity {
+  prefix: string;
+  registrations: number;
+  instances: string[];
+  instanceCount: number;
+  last: number; // unix ms
+}
+
+/**
+ * The network of a client address for grouping: /24 (IPv4, IPv4-mapped IPv6)
+ * or /48 (IPv6). These are also the narrowest ranges "Block range" offers.
+ */
+export function networkPrefix(ip: string): string | null {
+  const a = normalizeIp(ip);
+  const v4 = /^(?:::ffff:)?(\d+\.\d+\.\d+\.\d+)$/i.exec(a);
+  const c = v4 ? parseCidr(`${v4[1]}/24`) : parseCidr(`${a}/48`);
+  return c ? c.text : null;
+}
 const MAX_PENDING_KEYS = 20_000;
 const MAX_EVENT_INSTANCES = 2_000;
 const EVENTS_PER_INSTANCE = 50;
@@ -116,7 +165,14 @@ export interface ProviderHealth {
 
 /** Events the relay reports. All methods must be cheap and must never throw. */
 export interface RelayEventSink {
-  message(e: { instance: string; platform: string; status: string; reason?: string }): void;
+  /** `type`: the message type (PROTOCOL §3), "call" for a ring; absent when unparseable. */
+  message(e: {
+    instance: string;
+    platform: string;
+    status: string;
+    reason?: string;
+    type?: string;
+  }): void;
   registration(e: { instance: string; platform: string; deviceId: string; ip: string }): void;
   authFailure(e: { reason: string; instance: string | null; ip: string }): void;
   rateLimited(e: { scope: string; instance: string | null }): void;
@@ -143,6 +199,8 @@ type Row = { key: string; n: number };
 export class StatsCollector implements RelayEventSink {
   private pending = new Map<string, number>();
   private readonly events = new Map<string, InstanceEvent[]>();
+  private failures: FailureEvent[] = [];
+  private prefixEvents: Array<{ at: number; prefix: string; instance: string }> = [];
   readonly providers: { apns: ProviderHealth; fcm: ProviderHealth };
   private readonly store: Store;
   private readonly nowMs: () => number;
@@ -280,10 +338,29 @@ export class StatsCollector implements RelayEventSink {
 
   // ---- RelayEventSink ------------------------------------------------------
 
-  message(e: { instance: string; platform: string; status: string; reason?: string }): void {
+  message(e: {
+    instance: string;
+    platform: string;
+    status: string;
+    reason?: string;
+    type?: string;
+  }): void {
     this.count("msg", e.status, e.instance);
     this.count("msgp", `${e.platform}:${e.status}`, null);
+    if (e.type) this.count("mtype", `${e.type}:${e.status}`, null);
     const prov = providerOf(e.platform);
+    if (e.status === "error" || e.status === "invalid") {
+      this.failures.push({
+        at: this.nowMs(),
+        provider: prov,
+        platform: e.platform,
+        status: e.status,
+        reason: (e.reason ?? "unknown").slice(0, 80),
+        instance: e.instance,
+      });
+      if (this.failures.length > RECENT_FAILURES)
+        this.failures.splice(0, this.failures.length - RECENT_FAILURES);
+    }
     if (e.status === "error" || e.status === "invalid" || e.status === "gone") {
       this.count("err", `${prov}:${e.status}:${reasonKey(e.reason)}`, null);
     }
@@ -309,6 +386,11 @@ export class StatsCollector implements RelayEventSink {
 
   registration(e: { instance: string; platform: string; deviceId: string; ip: string }): void {
     this.count("reg", e.platform, e.instance);
+    const prefix = networkPrefix(e.ip);
+    if (prefix) {
+      this.prefixEvents.push({ at: this.nowMs(), prefix, instance: e.instance });
+      if (this.prefixEvents.length > MAX_PREFIX_EVENTS) this.prunePrefixes(true);
+    }
     this.addEvent(e.instance, {
       kind: "registration",
       detail: `registered ${e.platform} device`,
@@ -421,6 +503,43 @@ export class StatsCollector implements RelayEventSink {
       )
       .all(instance, kind, Math.floor(this.minuteNow() / 60) - hours) as Row[];
     return Object.fromEntries(rows.map((r) => [r.key, r.n]));
+  }
+
+  /** Recent failed deliveries, newest first (optionally of one provider). */
+  recentFailures(provider?: Provider): FailureEvent[] {
+    const list = provider ? this.failures.filter((f) => f.provider === provider) : this.failures;
+    return [...list].reverse();
+  }
+
+  private prunePrefixes(force = false): void {
+    const from = this.nowMs() - PREFIX_WINDOW_MS;
+    let i = 0;
+    while (i < this.prefixEvents.length && (this.prefixEvents[i]?.at ?? 0) < from) i++;
+    if (force && i === 0) i = Math.ceil(this.prefixEvents.length / 10);
+    if (i > 0) this.prefixEvents.splice(0, i);
+  }
+
+  /** Registrations of the last hour grouped by network (/24, /48), busiest first. */
+  registrationPrefixes(limit = 20): PrefixActivity[] {
+    this.prunePrefixes();
+    const by = new Map<string, { n: number; inst: Set<string>; last: number }>();
+    for (const e of this.prefixEvents) {
+      const g = by.get(e.prefix) ?? { n: 0, inst: new Set<string>(), last: 0 };
+      g.n++;
+      g.inst.add(e.instance);
+      g.last = Math.max(g.last, e.at);
+      by.set(e.prefix, g);
+    }
+    return [...by.entries()]
+      .map(([prefix, g]) => ({
+        prefix,
+        registrations: g.n,
+        instances: [...g.inst].slice(0, 5),
+        instanceCount: g.inst.size,
+        last: g.last,
+      }))
+      .sort((a, b) => b.registrations - a.registrations || b.last - a.last)
+      .slice(0, limit);
   }
 
   /**

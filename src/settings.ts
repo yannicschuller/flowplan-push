@@ -33,6 +33,8 @@ export const NOTABLE_DEFAULTS: NotableSettings = {
 };
 
 export const WEBHOOK_FORMATS = ["json", "discord", "ntfy"] as const;
+export const REPORT_FREQUENCIES = ["off", "daily", "weekly"] as const;
+export type ReportFrequency = (typeof REPORT_FREQUENCIES)[number];
 export type WebhookFormat = (typeof WEBHOOK_FORMATS)[number];
 
 export const alertSchema = z.object({
@@ -65,6 +67,22 @@ export const alertSchema = z.object({
   /** Authentication failures of send requests within the window that alert. */
   authFailures: int(1, 1_000_000),
   authMinutes: int(5, 120),
+
+  pauseEnabled: z.boolean(),
+  /** Alert when sending has been paused (kill switch) for this many minutes (0: at once). */
+  pauseMinutes: int(0, 7 * 24 * 60),
+
+  /** Alert while registrations are encrypted with an old storage key (rotate-keys pending). */
+  staleKeyEnabled: z.boolean(),
+
+  /** Alert when instances are notable (thresholds of the notable-instances section). */
+  notableEnabled: z.boolean(),
+
+  /** Report by e-mail: off, every day or every week, at this full hour (UTC). */
+  reportFrequency: z.enum(REPORT_FREQUENCIES),
+  reportHour: int(0, 23),
+  /** Weekday of the weekly report: 1 = Monday … 7 = Sunday. */
+  reportWeekday: int(1, 7),
 });
 export type AlertSettings = z.infer<typeof alertSchema>;
 
@@ -85,6 +103,13 @@ export const ALERT_DEFAULTS: AlertSettings = {
   authEnabled: true,
   authFailures: 200,
   authMinutes: 10,
+  pauseEnabled: true,
+  pauseMinutes: 60,
+  staleKeyEnabled: true,
+  notableEnabled: false,
+  reportFrequency: "off",
+  reportHour: 7,
+  reportWeekday: 1,
 };
 
 const NOTABLE_KEY = "notable_settings";
@@ -125,16 +150,21 @@ export function getAlertSettings(store: Store): AlertSettings {
 
 export class SettingsError extends Error {}
 
-/** Form fields → typed values: checkboxes are "on" when ticked, numbers are whole or decimal. */
+/**
+ * Form fields → typed values: checkboxes are "on" when ticked, numbers are
+ * whole or decimal. `prefix` names the fields of one section when two
+ * sections share a form (the notable thresholds use "notable_").
+ */
 function fromForm(
   form: URLSearchParams,
   shape: Record<string, z.ZodType>,
   current: Record<string, unknown>,
+  prefix = "",
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [k, field] of Object.entries(shape)) {
     const cur = current[k];
-    const raw = form.get(k);
+    const raw = form.get(prefix + k);
     if (typeof cur === "boolean") {
       out[k] = raw === "on" || raw === "true" || raw === "1";
     } else if (typeof cur === "number") {
@@ -157,12 +187,16 @@ function diff(a: Record<string, unknown>, b: Record<string, unknown>) {
   return d;
 }
 
+/** Field prefix of the notable thresholds in the combined alerts form. */
+export const NOTABLE_PREFIX = "notable_";
+
 export function parseNotableForm(
   store: Store,
   form: URLSearchParams,
+  prefix = "",
 ): { next: NotableSettings; changes: Record<string, [unknown, unknown]> } {
   const cur = getNotableSettings(store);
-  const next = notableSchema.parse(fromForm(form, notableSchema.shape, cur));
+  const next = notableSchema.parse(fromForm(form, notableSchema.shape, cur, prefix));
   return { next, changes: diff(cur, next) };
 }
 

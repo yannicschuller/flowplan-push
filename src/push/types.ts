@@ -14,3 +14,16 @@ export function retryDelayMs(retryAfterHeader: string | undefined, base: number)
   if (Number.isFinite(ra) && ra > 0) return Math.min(5000, ra * 1000);
   return base + Math.floor(Math.random() * base * 2);
 }
+
+/**
+ * Result of an operator's credential check (admin "Check credentials"): a
+ * request that proves Apple or Google accept the relay's credentials without
+ * reaching any device.
+ */
+export interface CredentialCheck {
+  provider: "apns" | "fcm";
+  /** true: accepted; false: refused; null: no answer (network, provider down). */
+  ok: boolean | null;
+  /** Short code or reason (never a token, key or message body). */
+  detail: string;
+}

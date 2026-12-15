@@ -15,8 +15,11 @@ import { createRelayMetrics, type RelayMetrics } from "./metrics.ts";
 import { type MailTransport, Notifier } from "./notify.ts";
 import { ApnsClient } from "./push/apns.ts";
 import { FcmClient } from "./push/fcm.ts";
+import type { CredentialCheck } from "./push/types.ts";
 import { UnifiedPushClient } from "./push/unifiedpush.ts";
 import { Relay } from "./relay.ts";
+import { buildReport } from "./report.ts";
+import { getNotableSettings } from "./settings.ts";
 import { StatsCollector } from "./stats.ts";
 import { relayVersion } from "./version.ts";
 
@@ -43,6 +46,10 @@ export interface AppOverrides {
   alertFetch?: typeof fetch;
   /** Tests: do not start the alert timer. */
   alertTimer?: boolean;
+  /** Tests: replaces the providers' credential check ("Check credentials"). */
+  credentialCheck?: () => Promise<CredentialCheck[]>;
+  /** Tests: the clock of the alert engine and the report. */
+  now?: () => number;
 }
 
 export function createApp(config: Config, overrides: AppOverrides = {}): App {
@@ -66,7 +73,26 @@ export function createApp(config: Config, overrides: AppOverrides = {}): App {
     transport: overrides.mailTransport,
     fetch: overrides.alertFetch,
   });
-  const alerts = new AlertEngine(store, stats, notifier, logger);
+  const now = overrides.now ?? Date.now;
+  const alerts: AlertEngine = new AlertEngine(store, stats, notifier, logger, now, {
+    context: () => ({
+      paused: store.getPause(),
+      staleKeyDevices: store.staleKeyDeviceCount(),
+      notable: analytics.notable(getNotableSettings(store)),
+    }),
+    report: (period) =>
+      buildReport(
+        {
+          store,
+          stats,
+          analytics,
+          alertStates: () => alerts.states(),
+          publicUrl: config.publicUrl,
+          now,
+        },
+        period,
+      ),
+  });
   if (overrides.alertTimer !== false) alerts.start();
   const relay = new Relay({
     store,
@@ -129,6 +155,15 @@ export function createApp(config: Config, overrides: AppOverrides = {}): App {
         actions,
         analytics,
         alerts,
+        checkCredentials:
+          overrides.credentialCheck ??
+          (async () => {
+            const out: CredentialCheck[] = [];
+            const topic = config.allowedBundleIds[0] ?? "app.flowplan.mobile";
+            if (apns) out.push(await apns.checkCredentials(topic));
+            if (fcm) out.push(await fcm.checkCredentials());
+            return out;
+          }),
         version: relayVersion(),
         commit: config.commit,
         startedAt,

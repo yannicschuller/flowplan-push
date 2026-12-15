@@ -1,6 +1,9 @@
+import type { NotableInstance } from "./analytics.ts";
 import type { Store } from "./db.ts";
 import type { Logger } from "./log.ts";
 import type { AlertMessage, ChannelResult, Notifier } from "./notify.ts";
+import type { Report, ReportPeriod } from "./report.ts";
+import { reportDue } from "./report.ts";
 import { type AlertSettings, getAlertSettings } from "./settings.ts";
 import { CREDENTIAL_REASONS, type Provider, type StatsCollector } from "./stats.ts";
 
@@ -46,8 +49,26 @@ function pct(part: number, total: number): string {
   return `${p < 10 ? p.toFixed(1) : Math.round(p)}%`;
 }
 
+/** State outside the statistics that some rules read (pause, storage keys, notable instances). */
+export interface RuleContext {
+  /** Unix seconds. */
+  now: number;
+  paused: { since: number; by: string; reason: string } | null;
+  staleKeyDevices: number;
+  notable: NotableInstance[];
+}
+
+/** Rules whose problems are critical (shown red); the others are warnings. */
+export function isCriticalProblem(key: string): boolean {
+  return key.startsWith("provider:") || key.startsWith("credentials:") || key === "paused";
+}
+
 /** Evaluates every rule; disabled rules report inactive. Pure apart from reading statistics. */
-export function evaluateRules(stats: StatsCollector, s: AlertSettings): Problem[] {
+export function evaluateRules(
+  stats: StatsCollector,
+  s: AlertSettings,
+  ctx: RuleContext | null = null,
+): Problem[] {
   const out: Problem[] = [];
   for (const p of ["apns", "fcm"] as const) {
     const h = stats.providers[p];
@@ -108,8 +129,60 @@ export function evaluateRules(stats: StatsCollector, s: AlertSettings): Problem[
     text: `${auth} send requests failed authentication in the last ${s.authMinutes} minutes (threshold ${s.authFailures}). Someone may be probing the relay, or an instance has a broken key.`,
     value: `${auth} in ${s.authMinutes} min`,
   });
+
+  if (ctx) {
+    const p = ctx.paused;
+    const pausedMin = p ? Math.floor((ctx.now - p.since) / 60) : 0;
+    out.push({
+      key: "paused",
+      active: s.pauseEnabled && p !== null && pausedMin >= s.pauseMinutes,
+      severity: "critical",
+      title: "Sending is paused",
+      text: p
+        ? `The relay refuses every send request (kill switch) since ${new Date(p.since * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC, for ${pausedMin} min, by ${p.by}: ${p.reason}. No notification reaches any device until an administrator resumes sending.`
+        : "Sending is not paused.",
+      value: p ? `paused for ${pausedMin} min` : "not paused",
+    });
+    out.push({
+      key: "stale_key",
+      active: s.staleKeyEnabled && ctx.staleKeyDevices > 0,
+      severity: "warning",
+      title: "Registrations use an old storage key",
+      text: `${ctx.staleKeyDevices} registrations are still encrypted with an old RELAY_STORAGE_KEY. Run \`admin rotate-keys\`, then remove the old key from RELAY_OLD_STORAGE_KEYS.`,
+      value: `${ctx.staleKeyDevices} registrations`,
+    });
+    const n = ctx.notable.length;
+    out.push({
+      key: "notable",
+      active: s.notableEnabled && n > 0,
+      severity: "warning",
+      title: "Notable instances",
+      text: `${n === 1 ? "1 instance is" : `${n} instances are`} notable: ${ctx.notable
+        .slice(0, 5)
+        .map((x) => `${x.instance} (${x.detail})`)
+        .join("; ")}${n > 5 ? "; …" : ""}.`,
+      value: n === 1 ? "1 instance" : `${n} instances`,
+    });
+  }
   return out;
 }
+
+function resolvedTitle(key: string, title: string): string {
+  if (key === "paused") return "Sending resumed";
+  if (key === "stale_key") return "Storage key rotation finished";
+  if (key === "notable") return "No notable instances";
+  return title.replace(/ is failing$/, " recovered");
+}
+
+export interface AlertEngineOptions {
+  /** State for the pause, storage-key and notable rules (without it those rules are off). */
+  context?: () => Omit<RuleContext, "now">;
+  /** Builds the e-mail report (without it no report is sent). */
+  report?: (period: ReportPeriod) => Report;
+}
+
+/** Settings key of the time (unix ms) the last report went out. */
+const REPORT_LAST_KEY = "report_last_sent";
 
 export class AlertEngine {
   private readonly store: Store;
@@ -117,6 +190,7 @@ export class AlertEngine {
   private readonly notifier: Notifier;
   private readonly logger: Logger;
   private readonly now: () => number;
+  private readonly opts: AlertEngineOptions;
   private running: Promise<void> | null = null;
   private timer: NodeJS.Timeout | null = null;
 
@@ -126,12 +200,49 @@ export class AlertEngine {
     notifier: Notifier,
     logger: Logger,
     now: () => number = Date.now,
+    opts: AlertEngineOptions = {},
   ) {
     this.store = store;
     this.stats = stats;
     this.notifier = notifier;
     this.logger = logger;
     this.now = now;
+    this.opts = opts;
+  }
+
+  /** The rule context now (null when the engine was built without one). */
+  ruleContext(): RuleContext | null {
+    const c = this.opts.context?.();
+    return c ? { ...c, now: Math.floor(this.now() / 1000) } : null;
+  }
+
+  /** Unix ms of the last report, or null. */
+  lastReportAt(): number | null {
+    const v = Number(this.store.getSetting(REPORT_LAST_KEY));
+    return Number.isFinite(v) && v > 0 ? v : null;
+  }
+
+  /** Sends the report now (the "Send report now" button); null without e-mail or report. */
+  async sendReport(period: ReportPeriod): Promise<ChannelResult | null> {
+    if (!this.opts.report) return null;
+    let r: Report;
+    try {
+      r = this.opts.report(period);
+    } catch (e) {
+      this.logger.error("report failed", { error: e });
+      return { channel: "email", ok: false, error: "build_failed" };
+    }
+    const res = await this.notifier.sendEmail(r.subject, r.text);
+    if (res?.ok) this.store.setSetting(REPORT_LAST_KEY, String(this.now()));
+    return res;
+  }
+
+  private async maybeReport(s: AlertSettings): Promise<void> {
+    if (!this.opts.report || !this.notifier.emailConfigured || s.reportFrequency === "off") return;
+    if (!reportDue(s, this.now(), this.lastReportAt())) return;
+    // Mark first, so a slow or failing SMTP server does not cause a report every minute.
+    this.store.setSetting(REPORT_LAST_KEY, String(this.now()));
+    await this.sendReport(s.reportFrequency);
   }
 
   get channels() {
@@ -216,7 +327,7 @@ export class AlertEngine {
 
   private async evaluate(): Promise<void> {
     const s = getAlertSettings(this.store);
-    const problems = evaluateRules(this.stats, s);
+    const problems = evaluateRules(this.stats, s, this.ruleContext());
     const now = this.now();
     const nowS = Math.floor(now / 1000);
     const known = new Map(this.states().map((r) => [r.key, r]));
@@ -272,7 +383,7 @@ export class AlertEngine {
               event: "resolved",
               key: p.key,
               severity: p.severity,
-              title: p.title.replace(/ is failing$/, " recovered"),
+              title: resolvedTitle(p.key, p.title),
               text: `Resolved${mins ? ` after ${mins} min` : ""}: ${p.title}. Now: ${p.value}.`,
               at: now,
             },
@@ -285,6 +396,7 @@ export class AlertEngine {
         this.save({ ...st, value: p.value, updatedAt: nowS });
       }
     }
+    await this.maybeReport(s);
   }
 
   private ruleEnabled(key: string, s: AlertSettings): boolean {
@@ -292,6 +404,9 @@ export class AlertEngine {
     if (key.startsWith("credentials:")) return s.credentialsEnabled;
     if (key === "error_rate") return s.errorRateEnabled;
     if (key === "auth_failures") return s.authEnabled;
+    if (key === "paused") return s.pauseEnabled;
+    if (key === "stale_key") return s.staleKeyEnabled;
+    if (key === "notable") return s.notableEnabled;
     return true;
   }
 

@@ -820,6 +820,15 @@ export class Store {
     };
   }
 
+  /** Registrations still encrypted with an older storage key (`admin rotate-keys` pending). */
+  staleKeyDeviceCount(): number {
+    return (
+      this.db
+        .prepare("SELECT COUNT(*) AS n FROM devices WHERE key_id != ?")
+        .get(this.cipher.currentKeyId) as { n: number }
+    ).n;
+  }
+
   /** Instances with at least one registered device. */
   instanceCount(): number {
     return (
