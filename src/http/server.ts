@@ -16,6 +16,8 @@ export interface ServerDeps {
   metrics: RelayMetrics;
   logger: Logger;
   metricsToken: string | null;
+  /** GET /diagnostics (src/diagnostics.ts); null/undefined = off, answers 404. */
+  diagnostics?: { token: string; build: () => unknown } | null;
   trustProxyHops: number;
   hsts: boolean;
   healthCheck?: () => boolean;
@@ -132,6 +134,7 @@ function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
 function routeName(method: string, path: string): string {
   if (path === "/healthz") return "healthz";
   if (path === "/metrics") return "metrics";
+  if (path === "/diagnostics") return "diagnostics";
   if (path === "/v1/send") return "send";
   if (path === "/v1/devices") return "register";
   if (path.startsWith("/v1/devices/")) return "unregister";
@@ -202,20 +205,18 @@ export function createRequestHandler(deps: ServerDeps) {
     if (path === "/metrics") {
       if (!deps.metricsToken) return notFound();
       if (method !== "GET") return methodNotAllowed("GET");
-      const auth = String(req.headers.authorization ?? "");
-      const presented = auth.startsWith("Bearer ") ? auth.slice(7) : "";
-      if (!safeEqual(presented, deps.metricsToken)) {
-        return {
-          status: 401,
-          body: { error: "unauthorized" },
-          headers: { "www-authenticate": "Bearer" },
-        };
-      }
+      if (!bearerMatches(req, deps.metricsToken)) return unauthorized();
       return {
         status: 200,
         body: metrics.registry.render(),
         headers: { "content-type": "text/plain; version=0.0.4; charset=utf-8" },
       };
+    }
+
+    if (path === "/diagnostics" && deps.diagnostics) {
+      if (method !== "GET") return methodNotAllowed("GET");
+      if (!bearerMatches(req, deps.diagnostics.token)) return unauthorized();
+      return { status: 200, body: deps.diagnostics.build() };
     }
 
     if (path === "/v1/devices") {
@@ -244,6 +245,11 @@ export function createRequestHandler(deps: ServerDeps) {
   }
 }
 
+function bearerMatches(req: IncomingMessage, token: string): boolean {
+  const auth = String(req.headers.authorization ?? "");
+  return safeEqual(auth.startsWith("Bearer ") ? auth.slice(7) : "", token);
+}
+
 function singleHeader(req: IncomingMessage, name: string): string | undefined {
   const v = req.headers[name];
   return typeof v === "string" ? v : undefined;
@@ -258,6 +264,11 @@ function decodeURIComponentSafe(s: string): string {
 }
 
 const notFound = (): HttpResult => ({ status: 404, body: { error: "not_found" } });
+const unauthorized = (): HttpResult => ({
+  status: 401,
+  body: { error: "unauthorized" },
+  headers: { "www-authenticate": "Bearer" },
+});
 const methodNotAllowed = (allow: string): HttpResult => ({
   status: 405,
   body: { error: "method_not_allowed" },

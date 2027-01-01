@@ -23,6 +23,7 @@ services:
       # Reverse-proxy hops in front of the relay (one Traefik/Caddy/nginx = 1).
       TRUST_PROXY: ${TRUST_PROXY:-1}
       METRICS_TOKEN: ${METRICS_TOKEN:-}
+      DIAGNOSTICS_TOKEN: ${DIAGNOSTICS_TOKEN:-}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       # Optional admin dashboard at /admin (README "Admin dashboard (OIDC)").
       # Leave ADMIN_OIDC_ISSUER empty to keep it disabled.

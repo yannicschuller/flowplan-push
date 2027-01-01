@@ -8,6 +8,7 @@ import { Analytics } from "./analytics.ts";
 import type { Config } from "./config.ts";
 import { StorageCipher } from "./crypto/storage.ts";
 import { Store } from "./db.ts";
+import { buildDiagnostics } from "./diagnostics.ts";
 import { createHttpServer } from "./http/server.ts";
 import { InstanceKeyResolver } from "./instance/keys.ts";
 import { createLogger, type Logger } from "./log.ts";
@@ -176,6 +177,21 @@ export function createApp(config: Config, overrides: AppOverrides = {}): App {
     metrics,
     logger,
     metricsToken: config.metricsToken,
+    diagnostics: config.diagnosticsToken
+      ? {
+          token: config.diagnosticsToken,
+          build: () =>
+            buildDiagnostics({
+              store,
+              stats,
+              alerts,
+              version: relayVersion(),
+              commit: config.commit,
+              startedAt,
+              unifiedPush: config.unifiedPush,
+            }),
+        }
+      : null,
     trustProxyHops: config.trustProxyHops,
     hsts: config.publicUrl.startsWith("https://"),
     admin,

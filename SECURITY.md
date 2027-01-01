@@ -26,6 +26,7 @@ and missing headers on endpoints that serve no HTML.
 | Instance signing keys (Ed25519) | instance DB | private key never leaves the instance; public keys at `/.well-known/flowplan-push` |
 | Device decryption keys (X25519) | Keychain / Android Keystore | never leave the device |
 | Admin dashboard sessions | relay DB | only SHA-256 of the 256-bit session id; 30 min idle, 8 h absolute; invalidated when the admin configuration changes |
+| `DIAGNOSTICS_TOKEN` | relay environment, the operator's tool | read-only access to `GET /diagnostics`: failure reasons and the addresses of the instances they belong to; never device tokens, push endpoints, IP addresses or payloads. Its own token, because `/metrics` is aggregates only |
 | OIDC client secret | relay environment only | sent only to the configured identity provider's token endpoint (https) |
 | Admin audit log | relay DB | append-only (SQLite triggers refuse `UPDATE` and `DELETE`); also written to the log output |
 | SMTP password, alert webhook URL (may contain a token) | relay environment only | never stored in the database, shown in the dashboard or logged (errors are logged as codes only); sent only to the configured SMTP server / webhook |
@@ -104,8 +105,8 @@ CSP, `frame-ancestors 'none'`, `no-store` and HSTS.
 The dashboard at `/admin` is the only part of the relay that serves HTML and the only part with
 operator powers over the network (block instances and IP ranges, delete registrations, pause all
 sending). It is **disabled unless `ADMIN_OIDC_ISSUER` is set**; then every `/admin` path answers
-404, exactly like any unknown path. The relay API (`/v1/*`, `/healthz`, `/metrics`) does not
-depend on it in any way. When enabled:
+404, exactly like any unknown path. The relay API (`/v1/*`, `/healthz`, `/metrics`,
+`/diagnostics`) does not depend on it in any way. When enabled:
 
 **Who can get in.** Only accounts that complete an OpenID Connect login at the configured
 identity provider *and* match `ADMIN_SUBJECTS`, `ADMIN_EMAILS` (with `email_verified` true when

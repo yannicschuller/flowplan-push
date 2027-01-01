@@ -79,6 +79,8 @@ export interface Config {
   unifiedPush: boolean;
   trustProxyHops: number;
   metricsToken: string | null;
+  /** Bearer token of GET /diagnostics; separate, because that answer names instances. */
+  diagnosticsToken: string | null;
   logLevel: LogLevel;
   admin: AdminConfig | null;
   /** Build commit (image label), shown on the admin dashboard. */
@@ -429,6 +431,16 @@ export function loadConfig(env: Env = process.env): Config {
     throw new ConfigError("METRICS_TOKEN must be at least 32 characters (openssl rand -hex 32)");
   }
 
+  const diagnosticsToken = valueOrFile(env, "DIAGNOSTICS_TOKEN")?.trim() || null;
+  if (diagnosticsToken && diagnosticsToken.length < 32) {
+    throw new ConfigError(
+      "DIAGNOSTICS_TOKEN must be at least 32 characters (openssl rand -hex 32)",
+    );
+  }
+  if (diagnosticsToken && diagnosticsToken === metricsToken) {
+    throw new ConfigError("DIAGNOSTICS_TOKEN must not be the same value as METRICS_TOKEN");
+  }
+
   const logLevel = (env.LOG_LEVEL ?? "info").trim().toLowerCase() as LogLevel;
   if (!["debug", "info", "warn", "error", "silent"].includes(logLevel)) {
     throw new ConfigError("LOG_LEVEL must be debug, info, warn, error or silent");
@@ -459,6 +471,7 @@ export function loadConfig(env: Env = process.env): Config {
     unifiedPush: bool(env, "UNIFIEDPUSH", true),
     trustProxyHops,
     metricsToken,
+    diagnosticsToken,
     logLevel,
     admin: parseAdmin(env, publicUrl),
     commit: (env.RELAY_COMMIT ?? "").trim().slice(0, 40) || null,

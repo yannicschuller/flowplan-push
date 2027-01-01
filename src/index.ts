@@ -39,6 +39,7 @@ app.server.listen(config.port, config.host, () => {
     bundles: config.allowedBundleIds,
     trustProxyHops: config.trustProxyHops,
     metrics: !!config.metricsToken,
+    diagnostics: !!config.diagnosticsToken,
     admin: config.admin
       ? { issuer: config.admin.issuer, ipRestricted: !!config.admin.allowedIps }
       : false,

@@ -192,7 +192,8 @@ key, every registration becomes useless.** Apps re-register by themselves within
 until then they get no pushes. The relay refuses to start without a key, or with a key that
 is too short or obviously weak.
 
-Optional: a token for the Prometheus endpoint, `openssl rand -hex 32` → `METRICS_TOKEN`.
+Optional: a token for the Prometheus endpoint, `openssl rand -hex 32` → `METRICS_TOKEN`, and
+another one for the failure reasons (`GET /diagnostics`) → `DIAGNOSTICS_TOKEN`.
 
 ### 4. Deploy
 
@@ -235,7 +236,7 @@ The relay is one container with one volume. Any platform that runs containers wo
   | `FCM_SERVICE_ACCOUNT` | full contents of the service-account JSON (or base64 of it) |
   | `TRUST_PROXY` | number of proxy hops, see above (usually `1`) |
   | `ALLOWED_BUNDLE_IDS` | only if your app is not `app.flowplan.mobile` |
-  | `METRICS_TOKEN` | optional, from step 3 |
+  | `METRICS_TOKEN`, `DIAGNOSTICS_TOKEN` | optional, from step 3 |
 
   Instead of pasting keys into variables you can mount them as files (Docker/Kubernetes
   secrets) and set `APNS_KEY_FILE`, `FCM_SERVICE_ACCOUNT_FILE` and
@@ -711,6 +712,16 @@ within 30 days, or when they next start with a changed token.
   `flowplan_push_instances_active_24h` / `_7d` (instances that sent notifications),
   `flowplan_push_sending_paused`. Alert on a rising share of
   `status="error"` (credentials, Apple or Google outage) and on `flowplan_push_sending_paused == 1`.
+- `GET /diagnostics` with `Authorization: Bearer $DIAGNOSTICS_TOKEN` answers JSON for the
+  operator's own tools (flowplan-admin reads it): the relay's version and start time, the last 50
+  failed deliveries (time, provider, platform, status, reason, address of the instance), rejected
+  send requests and provider failures by reason over 1 h and 24 h (UnifiedPush included), the
+  health of APNs and FCM and the state of the alerts. `since` says from when on these numbers
+  count: failures and provider health live in memory and start again with the relay, the counters
+  are in the database. It has its own token because it **names instances**, while `/metrics` is
+  aggregates only. It never contains device or relay tokens, push endpoints, IP addresses or
+  payloads. It answers 404 if `DIAGNOSTICS_TOKEN` is not set and, like `/metrics`, is not covered
+  by `ADMIN_ALLOWED_IPS`.
 - The [admin dashboard](#7-admin-dashboard-oidc) shows the same numbers live, per instance.
 - Logs are JSON lines on stdout. They never contain device tokens, relay tokens, payloads or
   signatures (sensitive field names are redacted as a second line of defence). IP addresses
@@ -817,6 +828,7 @@ origins. **Never enable this on a public relay.**
 | `UNIFIEDPUSH` | no | `true` | Deliver to UnifiedPush endpoints (Android without Google services, PROTOCOL §6.12). `false` refuses such registrations |
 | `TRUST_PROXY` | no | `false` | Number of reverse-proxy hops whose `X-Forwarded-For` is trusted for the client IP (`true` = 1). One Caddy/Traefik/nginx/ingress = `1`, plus one per CDN or load balancer in front |
 | `METRICS_TOKEN` | no | – | Enables `/metrics` with this bearer token (≥ 32 characters) |
+| `DIAGNOSTICS_TOKEN` / `DIAGNOSTICS_TOKEN_FILE` | no | – | Enables `/diagnostics` with this bearer token (≥ 32 characters, not the value of `METRICS_TOKEN`) |
 | `LOG_LEVEL` | no | `info` | `debug`, `info`, `warn`, `error`, `silent` |
 | `WIDGET_PUSHES_PER_HOUR` | no | `20` | iOS widget push updates per relay token and hour (1–3600, PROTOCOL §6.11); more are answered `rate_limited` |
 | `RELAY_COMMIT` | no | – (set by the image build) | Commit shown on the admin dashboard |
@@ -859,6 +871,7 @@ The full contract is in [`PROTOCOL.md`](PROTOCOL.md). Implementation details bey
 | `POST /v1/send` | `200 {results}` | `400 invalid_request` / `invalid_instance`, `401 invalid_signature` / `stale_timestamp` / `unknown_key`, `403 instance_blocked`, `409 replayed`, `413`, `415`, `429`, `502 instance_keys_unavailable`, `503 relay_paused` (+ `Retry-After: 300`, operator kill switch) |
 | `GET /healthz` | `200 {status:"ok"}` | `503` |
 | `GET /metrics` | Prometheus text | `401`, `404` if disabled |
+| `GET /diagnostics` | JSON (see Monitoring) | `401`, `404` if disabled |
 | `/admin/…` | admin dashboard (HTML, OIDC login) | `404` if not configured or the client IP is not in `ADMIN_ALLOWED_IPS` |
 
 Notes for implementers:
@@ -926,6 +939,7 @@ src/
   stats.ts            per-minute/per-hour statistics for the dashboard (SQLite, 30 days)
   analytics.ts        range queries, delivery rate, reasons, latency percentiles, devices, notable instances
   alerts.ts, notify.ts  alert rules and state; e-mail (nodemailer) and webhook delivery
+  diagnostics.ts      GET /diagnostics: failure reasons for the operator's tools
   settings.ts         alert and notable-instance thresholds (validated, stored in settings)
   metrics.ts, log.ts, ratelimit.ts, version.ts
 assets/               logo and fonts of the admin dashboard (see Third-party notices)
